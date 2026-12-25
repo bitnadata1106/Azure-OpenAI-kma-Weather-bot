@@ -1,0 +1,115 @@
+# CLAUDE.md — Weather AI Agent 리팩터링 지침
+
+이 파일은 이 레포에서 작업할 때 항상 따르는 기준이다. 아래 내용과 충돌하는 요청이 오면 먼저 확인한다.
+
+## 1. 프로젝트 목표
+- AI Agent를 새로 하나 만드는 실습이 아니다. **기존 Azure OpenAI 날씨 챗봇(키워드 if문 + 프롬프트 주입 방식)을 최신 OpenAI SDK와 LangGraph 기반 AI Agent로 바꾸는 리팩터링 프로젝트**다.
+- 바뀌기 전과 후를 비교해 설명할 수 있어야 한다. 기존 로직을 없앨 때는 무엇이 무엇으로 바뀌었는지 커밋 메시지나 README에 남긴다.
+  - 예: `"날씨" in user_input` + `extract_location()` 분기 → LLM의 Function Calling이 tool 호출 여부와 인자를 결정
+
+## 2. 작업 범위
+- 사용자는 교육 보조강사 인터뷰를 준비하고 있다. 기술 원리 설명과 학습은 **Claude 채팅창에서 따로** 한다.
+- **Claude Code는 개발에 집중한다.** 긴 이론 설명은 하지 않는다.
+- 대신 코드는 설명하고 디버깅하기 쉽게 쓴다.
+  - 단계마다 함수를 작게 나누고, 이름만 봐도 역할을 알 수 있게 짓는다.
+  - 주석은 "왜 이렇게 했는지"를 한국어로 짧게 쓴다.
+  - 실행 흐름을 따라갈 수 있게 로그를 남긴다. 예: 노드 진입, tool 호출 인자, tool 결과. `DEBUG` 환경변수로 켜고 끈다.
+
+## 3. 역할 분리 (핵심 원칙)
+| 계층 | 담당 | 위치 |
+|---|---|---|
+| **OpenAI SDK** | LLM 호출(Responses API), `tools` 스키마 전달, `function_call` 응답 받기 | `services/openai_service.py` |
+| **LangGraph** | 전체 실행 흐름: LLM 노드 → tool 필요 여부 판단 → Tool 노드 → 다시 LLM | `graph.py`, `state.py` |
+| **Tool** | 실제 외부 작업(기상청 API) 수행. LLM이나 그래프는 모름 | `tools/weather_tool.py` |
+
+- `openai_service.py`는 LangGraph를 import하지 않는다. `graph.py`는 OpenAI 클라이언트를 직접 만들지 않고 service를 통해서만 호출한다.
+- Tool 함수는 순수 Python 함수로 두고, 따로 떼어서 테스트할 수 있게 한다.
+- LLM 호출은 `langchain_openai` 래퍼 대신 **OpenAI SDK를 직접** 쓴다. 두 기술의 경계를 보여주는 것이 목적이다.
+
+## 4. 목표 디렉터리 구조
+```
+├── app.py                  # Streamlit UI (마지막 단계)
+├── main.py                 # CLI 진입점: 그래프 실행 루프
+├── graph.py                # LangGraph StateGraph 정의 (노드, 엣지, 조건부 라우팅)
+├── state.py                # AgentState (Responses API input 항목 리스트 등) 정의
+├── tools/
+│   ├── __init__.py         # TOOLS 레지스트리(이름→함수), TOOL_SCHEMAS export
+│   ├── weather_tool.py     # get_weather tool + 스키마, 기상청 초단기실황 호출
+│   └── location_resolver.py # 지역명 → 격자(nx, ny). data/kma_grid.csv 조회
+├── data/
+│   ├── 기상청41_..._격자_위경도(YYMM).xlsx  # 기상청 공식 격자 원본
+│   └── kma_grid.csv        # 실행할 때 쓰는 CSV (scripts/build_grid_csv.py로 생성)
+├── scripts/
+│   └── build_grid_csv.py   # xlsx → csv 변환 (데이터 갱신할 때만 실행, openpyxl 필요)
+├── services/
+│   ├── __init__.py
+│   └── openai_service.py   # 클라이언트 생성, responses.create 호출 (mock/real)
+├── config/
+│   └── settings.py         # .env 로드, 설정값을 한 곳에서 관리
+├── tests/                  # pytest (외부 API는 mock)
+├── .env.example            # 키 이름만 담은 템플릿 (커밋함)
+├── .env                    # 실제 키 (커밋 금지, .gitignore에 포함)
+├── .gitignore
+├── requirements.txt
+└── README.md
+```
+
+### 기존 파일 이관 계획
+| 기존 | 이관 후 |
+|---|---|
+| `generate_chat_response.py` | `services/openai_service.py`(호출 부분) + `graph.py`(흐름). 전역 `messages`는 `state.py`의 State로 바꾼다 |
+| `weather_api.py` | **완료**: `git mv`로 `tools/weather_tool.py`로 옮겼다 |
+| `weather_location.py`, 중복된 `LOCATION_COORDS` | **대체됨**: 9개 도시 딕셔너리 대신 기상청 공식 격자 파일로 전국 지역을 조회한다 (`tools/location_resolver.py`). 기존 파일 삭제는 사용자 확인 후에 한다 |
+| `main.py` | 그래프를 실행하는 CLI로 다시 작성 |
+| `streamlit_app.py` | `app.py` (마지막 단계). 지금은 없는 모듈(`audio_stt`, `chatbot`, `audio_tts`)을 import하고 있어 동작하지 않는다 |
+| `audio.py`, `notebooks/`, `*.wav`, `*.mp3` | **결정됨**: `.gitignore`로 git 추적에서만 뺐다. 로컬 파일은 그대로 보관한다 |
+| `assistant_runner.py` | 빈 파일. 삭제 후보 (삭제 전에 사용자에게 확인) |
+
+- 파일 이동은 `git mv`로 해서 히스토리를 남긴다.
+- **사용자 확인 없이 파일을 삭제하지 않는다.**
+
+## 개발 환경
+- 가상환경: `.venv/` (Python 3.11). 활성화는 `source .venv/bin/activate`
+- 패키지 설치: `.venv/bin/pip install -r requirements.txt`
+
+## 5. 구현 순서
+각 단계가 끝나면 실행해서 확인한 뒤 다음 단계로 간다.
+1. **구조 정리 + 설정**: 디렉터리 생성, `config/settings.py`, `.env.example`, `requirements.txt` 정리
+2. **OpenAI SDK 호출**: `openai_service.py`에 mock/real 인터페이스를 만들고, mock으로 응답 형식 확인
+3. **Function Calling**: `get_weather` tool 스키마를 정의하고, mock이 SDK 형식의 `function_call` 항목을 돌려주는지 확인
+4. **LangGraph StateGraph**: `llm` 노드 → 조건부 엣지 → `tools` 노드 → `llm` 루프
+5. **Tool 실행 및 결과 반환**: `function_call_output` 항목(`call_id` 포함)을 State에 추가하고 최종 답변 생성. 오류도 문자열로 LLM에 돌려준다
+6. **테스트 및 문서화**: pytest(격자 변환, tool, 라우팅 로직, mock LLM), README에 아키텍처와 Before/After 정리
+7. **Streamlit UI** (`app.py`): 기능 구현의 가장 마지막에 한다
+8. **최종 점검**: `LLM_MODE=real`로 실제 OpenAI를 호출해 전체 흐름 확인
+
+## 6. 규칙
+- Python 3.10+. 의존성은 `requirements.txt`에 적고, 핵심 패키지는 버전 하한을 명시한다 (`openai`, `langgraph`, `python-dotenv`, `requests`, `pytest`, `streamlit`).
+- 환경변수 이름은 아래와 같다. 이름을 바꿔야 하면 먼저 사용자에게 알린다.
+  - LLM: `LLM_MODE`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL`(선택)
+  - 기상청: `WEATHER_API_KEY`, `GET_KOREA_WEATHER` (기존 이름 유지)
+- `.env`와 API 키는 절대 커밋하지 않는다.
+
+## 7. LLM 연결 방식 (Azure 관련 규칙을 대체)
+- **Azure OpenAI는 더 이상 쓰지 않는다** (구독 종료). 일반 `OpenAI` 클라이언트를 쓴다.
+- `LLM_MODE=mock|real`로 전환한다. **기본값은 `mock`**이다.
+- **Responses API**(`client.responses.create`)를 쓴다. Chat Completions는 쓰지 않는다. 공식 문서가 새 프로젝트에 Responses를 권장한다.
+  - tool 정의: `{"type": "function", "name", "description", "parameters", "strict"}` (Chat Completions처럼 `function` 아래로 한 번 더 감싸지 않는다)
+  - tool 호출 요청: `response.output` 안의 `type: "function_call"` 항목 (`call_id`, `name`, `arguments`(JSON 문자열))
+  - tool 결과 반환: `{"type": "function_call_output", "call_id", "output"(문자열)}`
+  - 최종 텍스트: `response.output_text`
+- **상태는 직접 관리한다 (`store=False`).** `previous_response_id`는 쓰지 않는다.
+  - 대화 내역(input 항목 리스트)은 LangGraph State가 가진다. 매번 전체 리스트를 `input`으로 보낸다.
+  - 응답을 받으면 `response.output` 항목을 **전부** State에 추가한다. reasoning 모델의 reasoning 항목도 함께 돌려보내야 하기 때문이다.
+- mock 응답은 실제 SDK 응답과 **같은 형식**으로 만든다. `Response.model_validate()`로 검증해서, real로 바꿀 때 그래프와 tool 코드를 고치지 않아도 되게 한다.
+- mock/real 분기는 **`services/openai_service.py` 안에만** 둔다. `graph.py`와 tool은 지금이 어느 모드인지 몰라야 한다.
+- 기상청 API는 개발 중에도 **실제로 호출**한다. 단, pytest에서는 mock을 쓴다.
+- mock의 '날씨' 키워드 규칙은 가짜 LLM의 판단을 흉내 내는 용도다. `openai_service.py`의 mock 안에만 둔다.
+
+## 8. 지역 조회 (get_weather)
+- 기상청 초단기실황 API는 격자 좌표만 받는다. 지역명은 기상청 공식 격자 파일(`data/kma_grid.csv`)에서 찾아 좌표로 바꾼다.
+- tool은 예외를 던지지 않고 항상 dict를 반환한다. `status`는 `ok` / `ambiguous`(candidates) / `not_found`(suggestions) / `error`(message) 중 하나다.
+- `ambiguous`면 LLM이 사용자에게 되묻는다. 이 판단은 tool이 아니라 LLM 몫이다.
+- 격자 파일을 갱신할 때는 새 xlsx를 `data/`에 넣고 `scripts/build_grid_csv.py`를 실행한다.
+- 실제 LLM 호출은 전체를 다 만든 뒤 **최종 점검 단계**에서 한다. 그 전에는 `LLM_MODE=real`로 실행하지 않는다.
+- 커밋은 사용자가 요청할 때만 한다. 작업 브랜치는 `aiagent`다.

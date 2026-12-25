@@ -1,4 +1,17 @@
-requests
-openai
-python-dotenv
-streamlit
+# LLM 호출 / Tool Calling
+openai>=3.76,<4
+# 실행 흐름(StateGraph) 관리
+langgraph>=1.3,<2
+
+# 기상청 API 호출, 설정 로드
+requests>=2.34
+python-dotenv>=1.2
+
+# 격자 xlsx → csv 변환 스크립트용 (scripts/build_grid_csv.py, 실행 시에는 불필요)
+openpyxl>=3.1
+
+# 테스트
+pytest>=9.2
+
+# UI (마지막 단계)
+streamlit>=1.69
