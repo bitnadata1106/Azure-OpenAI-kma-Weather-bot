@@ -20,7 +20,8 @@ FAKE_WEATHER_KEY = "FAKEKEY_FOR_TESTS_0123456789"
 
 TEST_SETTINGS = Settings(
     llm_mode="mock",
-    openai_model="test-model",
+    llm_provider=None,
+    llm_model="test-model",
     weather_api_key=FAKE_WEATHER_KEY,
     weather_api_url="https://example.invalid/getUltraSrtNcst",
 )

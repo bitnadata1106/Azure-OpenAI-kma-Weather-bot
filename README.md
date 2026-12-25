@@ -302,10 +302,11 @@ python graph.py                  # 그래프 구조(mermaid) 출력
 
 | 변수 | 용도 |
 |---|---|
-| `LLM_MODE` | `mock`(기본값, 개발용 가짜 응답) 또는 `real`(실제 OpenAI API) |
-| `OPENAI_API_KEY` | OpenAI API 키 (`real`일 때 필요) |
-| `OPENAI_MODEL` | 사용할 모델 이름 (기본값 `gpt-4o-mini`) |
-| `OPENAI_BASE_URL` | 선택: OpenAI 호환 엔드포인트를 쓸 때만 지정 |
+| `LLM_MODE` | `mock`(기본값, 개발용 가짜 응답) 또는 `real`(실제 API) |
+| `LLM_PROVIDER` | `real`일 때 필수: `openai`, `groq`, `gemini` 중 하나 |
+| `LLM_MODEL` | 선택: 비워 두면 제공자 기본 모델 |
+| `OPENAI_API_KEY` / `GROQ_API_KEY` / `GEMINI_API_KEY` | 고른 제공자의 API 키 |
+| `OPENAI_BASE_URL` | 선택: 제공자 기본 주소 대신 다른 OpenAI 호환 주소를 쓸 때만 지정 |
 | `WEATHER_API_KEY` | 기상청 API 인증키 (공공데이터포털) |
 | `GET_KOREA_WEATHER` | 기상청 초단기실황 조회 URL |
 | `DEBUG` | 선택: `1`이면 실행 흐름 로그 출력 |

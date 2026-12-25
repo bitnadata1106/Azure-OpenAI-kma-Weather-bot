@@ -94,7 +94,9 @@ def test_to_input_items_keeps_every_output_item():
 
 
 # ---- real 모드: 실제 API 대신 가짜 client로 보낼 인자만 확인 ----
-class FakeClient:
+class FakeResponsesClient:
+    """client.responses.create(**kwargs)를 가로채 받은 인자를 기록한다."""
+
     def __init__(self):
         self.kwargs = None
         self.responses = self
@@ -105,25 +107,125 @@ class FakeClient:
 
 
 @pytest.fixture
-def fake_client(monkeypatch, use_settings):
-    use_settings(llm_mode="real", openai_api_key="sk-test")
-    client = FakeClient()
-    monkeypatch.setattr(svc, "_get_client", lambda: client)
-    return client
+def real_client(monkeypatch, use_settings):
+    """제공자를 정하고 가짜 client를 끼운다. 예: real_client("groq")"""
+
+    def _use(provider, **overrides):
+        keys = {"openai_api_key": "sk-test", "groq_api_key": "gsk-test", "gemini_api_key": "gm-test"}
+        use_settings(llm_mode="real", llm_provider=provider, **{**keys, **overrides})
+        client = FakeResponsesClient()
+        monkeypatch.setattr(svc, "_get_client", lambda: client)
+        return client
+
+    return _use
 
 
-def test_real_sends_full_state_with_store_false(fake_client):
+def test_openai_sends_full_state_with_store_false(real_client):
+    client = real_client("openai")
     items = [_user("서울 날씨")]
     svc.create_response(items, tools=TOOL_SCHEMAS, instructions="system prompt")
-    kwargs = fake_client.kwargs
+    kwargs = client.kwargs
     assert kwargs["input"] == items
     assert kwargs["store"] is False  # 상태는 LangGraph State가 관리한다
     assert kwargs["tools"] == TOOL_SCHEMAS
     assert kwargs["instructions"] == "system prompt"
-    assert kwargs["model"] == "test-model"
+    assert kwargs["model"] == "test-model"  # LLM_MODEL이 있으면 그 모델
 
 
-def test_real_omits_empty_optional_args(fake_client):
+def test_groq_does_not_send_store(real_client):
+    client = real_client("groq")
+    svc.create_response([_user("서울 날씨")], tools=TOOL_SCHEMAS)
+    assert "store" not in client.kwargs  # Groq는 store 인자를 지원하지 않는다
+    assert client.kwargs["tools"] == TOOL_SCHEMAS  # Responses 형식 그대로
+
+
+def test_real_omits_empty_optional_args(real_client):
+    client = real_client("openai")
     svc.create_response([_user("안녕")])
-    assert "tools" not in fake_client.kwargs
-    assert "instructions" not in fake_client.kwargs
+    assert "tools" not in client.kwargs
+    assert "instructions" not in client.kwargs
+
+
+@pytest.mark.parametrize(
+    "provider, expected_base_url, expected_key, expected_model",
+    [
+        ("openai", None, "sk-test", "gpt-4o-mini"),
+        ("groq", "https://api.groq.com/openai/v1", "gsk-test", "openai/gpt-oss-20b"),
+        ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai/", "gm-test", "gemini-flash-latest"),
+    ],
+)
+def test_provider_presets(real_client, provider, expected_base_url, expected_key, expected_model):
+    real_client(provider, llm_model=None)  # LLM_MODEL이 없으면 제공자 기본 모델
+    assert svc._client_config() == (expected_key, expected_base_url)
+    assert svc._model_name() == expected_model
+
+
+def test_base_url_override(real_client):
+    real_client("groq", openai_base_url="http://localhost:8000/v1")
+    assert svc._client_config()[1] == "http://localhost:8000/v1"
+
+
+# ---- gemini: Chat Completions로 보내고 Responses 형식으로 받는다 ----
+class FakeChatClient:
+    """client.chat.completions.create(**kwargs)를 가로챈다. 돌려줄 ChatCompletion을 미리 정한다."""
+
+    def __init__(self, completion):
+        self.kwargs = None
+        self.completion = completion
+        self.chat = self
+        self.completions = self
+
+    def create(self, **kwargs):
+        self.kwargs = kwargs
+        return self.completion
+
+
+def chat_completion(content=None, tool_calls=None):
+    from openai.types.chat import ChatCompletion
+
+    return ChatCompletion.model_validate({
+        "id": "chatcmpl-test", "object": "chat.completion", "created": 0, "model": "gemini-test",
+        "choices": [{
+            "index": 0, "finish_reason": "tool_calls" if tool_calls else "stop",
+            "message": {"role": "assistant", "content": content, "tool_calls": tool_calls},
+        }],
+    })
+
+
+@pytest.fixture
+def gemini_client(monkeypatch, use_settings):
+    def _use(completion):
+        use_settings(llm_mode="real", llm_provider="gemini", gemini_api_key="gm-test")
+        client = FakeChatClient(completion)
+        monkeypatch.setattr(svc, "_get_client", lambda: client)
+        return client
+
+    return _use
+
+
+def test_gemini_converts_request_and_response(gemini_client):
+    client = gemini_client(chat_completion(tool_calls=[{
+        "id": "call_g1", "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"location": "전주"}'},
+    }]))
+    response = svc.create_response([_user("전주 날씨")], tools=TOOL_SCHEMAS, instructions="system prompt")
+
+    # 보낸 것: Chat Completions 형식
+    assert client.kwargs["messages"][0] == {"role": "system", "content": "system prompt"}
+    assert client.kwargs["messages"][1] == {"role": "user", "content": "전주 날씨"}
+    assert client.kwargs["tools"][0]["function"]["name"] == "get_weather"
+    assert "input" not in client.kwargs and "store" not in client.kwargs
+
+    # 받은 것: Responses 형식 (그래프는 Gemini인지 모른다)
+    assert isinstance(response, Response)
+    call = response.output[0]
+    assert isinstance(call, ResponseFunctionToolCall)
+    assert call.call_id == "call_g1"
+    assert json.loads(call.arguments) == {"location": "전주"}
+    assert response.model == "gemini-test"
+
+
+def test_gemini_text_answer(gemini_client):
+    gemini_client(chat_completion(content="서울은 맑아요."))
+    response = svc.create_response([_user("서울 날씨")], tools=TOOL_SCHEMAS)
+    assert response.output_text == "서울은 맑아요."

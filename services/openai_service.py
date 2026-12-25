@@ -1,9 +1,9 @@
 """OpenAI SDK 계층: Responses API로 LLM을 호출하고, Tool Calling 요청/응답을 다룬다.
 
 - LangGraph를 모른다. 그래프는 이 모듈의 함수만 호출한다.
-- mock/real 분기는 이 파일 안에만 있다. 바깥에서는 어느 모드든
+- mock/real, 제공자(openai/groq/gemini) 분기는 이 파일 안에만 있다. 바깥에서는 어느 경우든
   똑같이 openai.types.responses.Response 객체를 받는다.
-- 상태는 직접 관리한다(store=False). 대화 내역(input 항목 리스트)은 호출하는 쪽(LangGraph State)이
+- 상태는 직접 관리한다. 대화 내역(input 항목 리스트)은 호출하는 쪽(LangGraph State)이
   가지고 있다가 매번 전체를 보낸다. 서버에 저장된 대화(previous_response_id)는 쓰지 않는다.
 """
 
@@ -11,17 +11,45 @@ import json
 import logging
 import time
 import uuid
+from dataclasses import dataclass
 from functools import lru_cache
+from typing import Literal
 
 from openai import OpenAI
 from openai.types.responses import Response
 
 from config.settings import settings
+from services import chat_completions_adapter as chat_adapter
 
 logger = logging.getLogger(__name__)
 
 # 날씨 안내는 사실 전달이 중요하므로 창의성(temperature)을 낮게 둔다.
 DEFAULT_TEMPERATURE = 0.3
+
+
+# ==========================
+# 제공자 프리셋: 같은 OpenAI SDK를 쓰고 base_url만 바꾼다
+# ==========================
+@dataclass(frozen=True)
+class ProviderPreset:
+    base_url: str | None  # None이면 SDK 기본값(api.openai.com)
+    default_model: str    # LLM_MODEL이 없을 때 쓸 모델
+    api: Literal["responses", "chat_completions"]  # 이 엔드포인트가 지원하는 API
+    supports_store: bool  # Responses API의 store 인자를 받는지
+
+
+PROVIDERS: dict[str, ProviderPreset] = {
+    # TODO(남은 단계 3): default_model은 잠정값이다. 실제 엔드포인트의 models.list()로 확인하고 확정한다.
+    "openai": ProviderPreset(base_url=None, default_model="gpt-4o-mini",
+                             api="responses", supports_store=True),
+    # Groq: Responses API를 지원한다(beta). store, include, previous_response_id는 미지원.
+    "groq": ProviderPreset(base_url="https://api.groq.com/openai/v1", default_model="openai/gpt-oss-20b",
+                           api="responses", supports_store=False),
+    # Gemini: OpenAI 호환 엔드포인트가 Chat Completions만 지원한다 → chat_completions_adapter로 변환
+    "gemini": ProviderPreset(base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+                             default_model="gemini-flash-latest",
+                             api="chat_completions", supports_store=False),
+}
 
 
 # ==========================
@@ -40,8 +68,8 @@ def create_response(
          {"type": "function_call_output", "call_id": "call_1", "output": "..."}]
     instructions: system 프롬프트. store=False라서 서버가 기억하지 못하므로 매번 함께 보낸다.
     """
-    logger.debug("[LLM] mode=%s, input=%d개, tools=%d개",
-                 settings.llm_mode, len(input_items), len(tools or []))
+    logger.debug("[LLM] mode=%s, provider=%s, input=%d개, tools=%d개",
+                 settings.llm_mode, settings.llm_provider, len(input_items), len(tools or []))
 
     if settings.llm_mode == "real":
         return _real_response(input_items, tools, instructions)
@@ -58,14 +86,25 @@ def to_input_items(response: Response) -> list[dict]:
 
 
 # ==========================
-# real: 실제 OpenAI API 호출
+# real: 실제 API 호출 (제공자는 PROVIDERS 표로 고른다)
 # ==========================
+def _preset() -> ProviderPreset:
+    return PROVIDERS[settings.llm_provider]
+
+
+def _model_name() -> str:
+    return settings.llm_model or _preset().default_model
+
+
+def _client_config() -> tuple[str | None, str | None]:
+    """(api_key, base_url). OPENAI_BASE_URL을 직접 지정했으면 프리셋 주소보다 우선한다."""
+    return settings.llm_api_key, settings.openai_base_url or _preset().base_url
+
+
 @lru_cache(maxsize=1)  # 클라이언트는 한 번만 만들어 재사용한다 (기존 코드는 호출할 때마다 새로 만들었다)
 def _get_client() -> OpenAI:
-    return OpenAI(
-        api_key=settings.openai_api_key,
-        base_url=settings.openai_base_url,  # None이면 SDK 기본값(api.openai.com)을 쓴다
-    )
+    api_key, base_url = _client_config()
+    return OpenAI(api_key=api_key, base_url=base_url)
 
 
 def _real_response(
@@ -73,20 +112,44 @@ def _real_response(
     tools: list[dict] | None,
     instructions: str | None,
 ) -> Response:
+    if _preset().api == "chat_completions":
+        return _chat_completions_response(input_items, tools, instructions)
+
     kwargs = {
-        "model": settings.openai_model,
+        "model": _model_name(),
         "input": input_items,
-        "store": False,  # 상태는 LangGraph State가 관리한다
         "temperature": DEFAULT_TEMPERATURE,
     }
+    # 상태는 LangGraph State가 관리하므로 서버에 저장하지 않는다.
+    # 단, store 인자 자체를 받지 않는 제공자(Groq)에는 보내지 않는다.
+    if _preset().supports_store:
+        kwargs["store"] = False
     # 값이 없는 인자는 아예 보내지 않는다 (tools=[]처럼 빈 값을 보내면 API가 거부할 수 있다)
     if tools:
         kwargs["tools"] = tools
     if instructions:
         kwargs["instructions"] = instructions
-    # TODO(8단계 최종 점검): reasoning 모델 + store=False 조합이면
+    # TODO(남은 단계 4): reasoning 모델 + store=False 조합이면
     #   include=["reasoning.encrypted_content"]가 필요할 수 있다. 실제 호출하면서 확인한다.
     return _get_client().responses.create(**kwargs)
+
+
+def _chat_completions_response(
+    input_items: list[dict],
+    tools: list[dict] | None,
+    instructions: str | None,
+) -> Response:
+    """Chat Completions만 지원하는 제공자(Gemini): 보낼 때와 받을 때 형식을 바꾼다."""
+    kwargs = {
+        "model": _model_name(),
+        "messages": chat_adapter.to_chat_messages(input_items, instructions),
+        "temperature": DEFAULT_TEMPERATURE,
+    }
+    if chat_tools := chat_adapter.to_chat_tools(tools):
+        kwargs["tools"] = chat_tools
+    completion = _get_client().chat.completions.create(**kwargs)
+    # 받은 응답을 Responses 형식으로 바꾸고, mock과 같은 방법(model_validate)으로 검증한다
+    return _build_response(chat_adapter.to_output_items(completion), tools, model=completion.model)
 
 
 # ==========================
@@ -224,17 +287,17 @@ def _function_call_item(name: str, arguments: dict) -> dict:
     }
 
 
-def _build_response(output_items: list[dict], tools: list[dict] | None) -> Response:
+def _build_response(output_items: list[dict], tools: list[dict] | None, model: str = "mock") -> Response:
     """Responses API 응답 형식에 맞는 dict를 만들고, SDK 모델로 검증해서 반환한다.
 
     model_validate()가 실패하면 실제 응답과 형식이 다르다는 뜻이다.
-    그래서 mock이 실제와 '모양이 같다'는 것을 SDK가 대신 보장해 준다.
+    그래서 mock과 Gemini 변환 결과가 실제 Responses 응답과 '모양이 같다'는 것을 SDK가 대신 보장해 준다.
     """
     return Response.model_validate({
         "id": _new_id("resp"),
         "object": "response",
         "created_at": int(time.time()),
-        "model": f"mock-{settings.openai_model}",
+        "model": model,
         "status": "completed",
         "output": output_items,
         "tools": tools or [],

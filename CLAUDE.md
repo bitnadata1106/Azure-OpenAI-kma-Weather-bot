@@ -89,7 +89,8 @@
 ## 6. 규칙
 - Python 3.10+. 의존성은 `requirements.txt`에 적고, 핵심 패키지는 버전 하한을 명시한다 (`openai`, `langgraph`, `python-dotenv`, `requests`, `pytest`, `streamlit`).
 - 환경변수 이름은 아래와 같다. 이름을 바꿔야 하면 먼저 사용자에게 알린다.
-  - LLM: `LLM_MODE`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL`(선택)
+  - LLM: `LLM_MODE`, `LLM_PROVIDER`, `LLM_MODEL`(선택), `OPENAI_API_KEY` / `GROQ_API_KEY` / `GEMINI_API_KEY`, `OPENAI_BASE_URL`(선택)
+    (2026-12-26: `OPENAI_MODEL` → `LLM_MODEL`로 변경, 제공자별 키 추가. 사용자 결정)
   - 기상청: `WEATHER_API_KEY`, `GET_KOREA_WEATHER` (기존 이름 유지)
 - `.env`와 API 키는 절대 커밋하지 않는다.
   - 커밋 전에 `git diff --cached`로 `.env.example`의 값이 모두 비어 있는지 확인한다. (2026-12-25에 `.env.example`에 들어간 기상청 키가 push돼서, 키를 재발급하고 히스토리를 다시 썼다)
@@ -97,29 +98,32 @@
 ## 7. LLM 연결 방식 (Azure 관련 규칙을 대체)
 - **Azure OpenAI는 더 이상 쓰지 않는다** (구독 종료). 일반 `OpenAI` 클라이언트를 쓴다.
 - `LLM_MODE=mock|real`로 전환한다. **기본값은 `mock`**이다.
-- **Responses API**(`client.responses.create`)를 쓴다. Chat Completions는 쓰지 않는다. 공식 문서가 새 프로젝트에 Responses를 권장한다.
+- **Responses API**(`client.responses.create`)를 기준 형식으로 쓴다. 공식 문서가 새 프로젝트에 Responses를 권장한다. Chat Completions는 Gemini 어댑터 안에서만 쓴다 (State와 그래프는 항상 Responses 형식).
   - tool 정의: `{"type": "function", "name", "description", "parameters", "strict"}` (Chat Completions처럼 `function` 아래로 한 번 더 감싸지 않는다)
   - tool 호출 요청: `response.output` 안의 `type: "function_call"` 항목 (`call_id`, `name`, `arguments`(JSON 문자열))
   - tool 결과 반환: `{"type": "function_call_output", "call_id", "output"(문자열)}`
   - 최종 텍스트: `response.output_text`
-- **상태는 직접 관리한다 (`store=False`).** `previous_response_id`는 쓰지 않는다.
+- **상태는 직접 관리한다 (`store=False`, store를 지원하지 않는 제공자에는 보내지 않음).** `previous_response_id`는 쓰지 않는다.
   - 대화 내역(input 항목 리스트)은 LangGraph State가 가진다. 매번 전체 리스트를 `input`으로 보낸다.
   - 응답을 받으면 `response.output` 항목을 **전부** State에 추가한다. reasoning 모델의 reasoning 항목도 함께 돌려보내야 하기 때문이다.
   - **LLM에는 최근 6개 메시지만 보낸다** (`graph.py`의 `MESSAGES_LIMIT`, 기존 코드의 `messages_limit = 6`). user/assistant 텍스트 메시지만 세고, 항상 user 메시지(턴 시작) 앞에서 잘라 `function_call`과 `function_call_output`의 짝이 깨지지 않게 한다. State는 지우지 않는다. `operator.add` reducer는 이어 붙이기만 하기 때문이다.
 - mock 응답은 실제 SDK 응답과 **같은 형식**으로 만든다. `Response.model_validate()`로 검증해서, real로 바꿀 때 그래프와 tool 코드를 고치지 않아도 되게 한다.
-- mock/real 분기는 **`services/openai_service.py` 안에만** 둔다. `graph.py`와 tool은 지금이 어느 모드인지 몰라야 한다.
+- mock/real, 제공자 분기는 **`services/` 안에만** 둔다 (`openai_service.py`에서 분기, 변환은 `chat_completions_adapter.py`). `graph.py`와 tool은 지금이 어느 모드인지 몰라야 한다.
 - 기상청 API는 개발 중에도 **실제로 호출**한다. 단, pytest에서는 mock을 쓴다.
 - mock의 '날씨' 키워드 규칙은 가짜 LLM의 판단을 흉내 내는 용도다. `openai_service.py`의 mock 안에만 둔다.
+- 실제 LLM 호출은 남은 단계 3부터 한다. 그 전에는 `LLM_MODE=real`로 실행하지 않는다.
+- **제공자**: `LLM_MODE=real`일 때 `LLM_PROVIDER=openai|groq|gemini`로 고른다. 경로는 `mock → groq / gemini → openai`.
+  - 제공자별 주소, 기본 모델, API 방식, store 지원 여부는 `services/openai_service.py`의 `PROVIDERS` 표 한 곳에 둔다. 모든 제공자는 같은 `OpenAI` 클라이언트를 쓰고 `base_url`만 다르다.
+  - openai: Responses API, `store=False`를 보낸다.
+  - groq: Responses API를 그대로 쓴다. `store`, `include`, `previous_response_id`는 미지원이라 보내지 않는다.
+  - gemini: OpenAI 호환 엔드포인트가 Chat Completions만 지원한다. `services/chat_completions_adapter.py`(순수 변환 함수)가 보낼 때 Chat 형식으로, 받을 때 Responses 형식으로 바꾸고, `_build_response()`로 검증한다. 그래프는 Gemini 응답도 똑같은 `Response`로 받는다.
+  - 기본 모델 이름은 잠정값이다. 남은 단계 3에서 `models.list()`로 확인하고 확정한다.
+  - 무료 한도가 작아서(Groq gpt-oss 10 RPM / 100 RPD) 실제 호출은 최소한으로 하고, 호출 횟수를 기록한다.
+  - pytest에서 실제 LLM을 부르는 테스트는 `@pytest.mark.real`로 표시한다. 기본 실행에서는 제외한다.
 
 ## 8. 지역 조회 (get_weather)
 - 기상청 초단기실황 API는 격자 좌표만 받는다. 지역명은 기상청 공식 격자 파일(`data/kma_grid.csv`)에서 찾아 좌표로 바꾼다.
 - tool은 예외를 던지지 않고 항상 dict를 반환한다. `status`는 `ok` / `ambiguous`(candidates) / `not_found`(suggestions) / `error`(message) 중 하나다.
 - `ambiguous`면 LLM이 사용자에게 되묻는다. 이 판단은 tool이 아니라 LLM 몫이다.
 - 격자 파일을 갱신할 때는 새 xlsx를 `data/`에 넣고 `scripts/build_grid_csv.py`를 실행한다.
-- 실제 LLM 호출은 남은 단계 3부터 한다. 그 전에는 `LLM_MODE=real`로 실행하지 않는다.
-- **제공자** (남은 단계 2에서 구현): 경로는 `mock → groq / gemini → openai`
-  - groq: Responses API 그대로 쓴다. `store`, `include`, `previous_response_id`는 미지원이라 보내지 않는다.
-  - gemini: OpenAI 호환 엔드포인트가 Chat Completions만 지원한다. 그래서 `services/chat_completions_adapter.py`에서 Responses 형식으로 변환한다. 그래프는 Gemini 응답도 똑같은 `Response`로 받는다.
-  - 무료 한도가 작아서(Groq gpt-oss 10 RPM / 100 RPD) 실제 호출은 최소한으로 하고, 호출 횟수를 기록한다.
-  - pytest에서 실제 LLM을 부르는 테스트는 `@pytest.mark.real`로 표시한다. 기본 실행에서는 제외한다.
 - 커밋은 사용자가 요청할 때만 한다. 작업 브랜치는 `aiagent`다.

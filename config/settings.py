@@ -16,15 +16,26 @@ from dotenv import load_dotenv
 load_dotenv()
 
 VALID_LLM_MODES = ("mock", "real")
+VALID_LLM_PROVIDERS = ("openai", "groq", "gemini")
+
+# 제공자 → 키를 담는 환경변수 이름 (에러 메시지와 llm_api_key에서 쓴다)
+PROVIDER_KEY_ENV = {
+    "openai": "OPENAI_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+}
 
 
 @dataclass(frozen=True)  # frozen: 실행 도중 설정이 바뀌지 않도록 막는다
 class Settings:
     # LLM
     llm_mode: str = "mock"
+    llm_provider: str | None = None  # real일 때 어느 제공자로 보낼지 (openai | groq | gemini)
+    llm_model: str | None = None     # 없으면 제공자 기본 모델 (services/openai_service.py의 PROVIDERS)
     openai_api_key: str | None = None
-    openai_model: str = "gpt-4o-mini"
-    openai_base_url: str | None = None
+    groq_api_key: str | None = None
+    gemini_api_key: str | None = None
+    openai_base_url: str | None = None  # 선택: 제공자 기본 주소 대신 쓸 OpenAI 호환 주소
 
     # 기상청
     weather_api_key: str | None = None
@@ -38,9 +49,25 @@ class Settings:
             raise ValueError(
                 f"LLM_MODE는 {VALID_LLM_MODES} 중 하나여야 합니다. 현재 값: {self.llm_mode!r}"
             )
-        # real 모드는 키가 없으면 어차피 호출할 때 실패한다. 그 전에 시작 시점에서 바로 알려준다.
-        if self.llm_mode == "real" and not self.openai_api_key:
-            raise ValueError("LLM_MODE=real 이면 OPENAI_API_KEY가 필요합니다.")
+        if self.llm_mode != "real":
+            return  # mock은 제공자와 키가 없어도 동작한다
+
+        # real 모드는 제공자나 키가 없으면 어차피 호출할 때 실패한다. 그 전에 시작 시점에서 바로 알려준다.
+        if self.llm_provider not in VALID_LLM_PROVIDERS:
+            raise ValueError(
+                f"LLM_MODE=real 이면 LLM_PROVIDER를 {VALID_LLM_PROVIDERS} 중 하나로 정해야 합니다. "
+                f"현재 값: {self.llm_provider!r}"
+            )
+        if not self.llm_api_key:
+            raise ValueError(
+                f"LLM_PROVIDER={self.llm_provider} 이면 {PROVIDER_KEY_ENV[self.llm_provider]}가 필요합니다."
+            )
+
+    @property
+    def llm_api_key(self) -> str | None:
+        """선택한 제공자의 키. 예: llm_provider='groq' → groq_api_key"""
+        keys = {"openai": self.openai_api_key, "groq": self.groq_api_key, "gemini": self.gemini_api_key}
+        return keys.get(self.llm_provider)
 
 
 def _empty_to_none(value: str | None) -> str | None:
@@ -51,8 +78,11 @@ def _empty_to_none(value: str | None) -> str | None:
 def load_settings() -> Settings:
     return Settings(
         llm_mode=os.getenv("LLM_MODE", "mock").strip().lower(),
+        llm_provider=_empty_to_none(os.getenv("LLM_PROVIDER", "").strip().lower()),
+        llm_model=_empty_to_none(os.getenv("LLM_MODEL")),
         openai_api_key=_empty_to_none(os.getenv("OPENAI_API_KEY")),
-        openai_model=os.getenv("OPENAI_MODEL") or "gpt-4o-mini",
+        groq_api_key=_empty_to_none(os.getenv("GROQ_API_KEY")),
+        gemini_api_key=_empty_to_none(os.getenv("GEMINI_API_KEY")),
         openai_base_url=_empty_to_none(os.getenv("OPENAI_BASE_URL")),
         weather_api_key=_empty_to_none(os.getenv("WEATHER_API_KEY")),
         weather_api_url=_empty_to_none(os.getenv("GET_KOREA_WEATHER")),
