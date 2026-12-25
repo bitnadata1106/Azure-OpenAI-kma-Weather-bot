@@ -74,14 +74,17 @@
 
 ## 5. 구현 순서
 각 단계가 끝나면 실행해서 확인한 뒤 다음 단계로 간다.
-1. **구조 정리 + 설정**: 디렉터리 생성, `config/settings.py`, `.env.example`, `requirements.txt` 정리
-2. **OpenAI SDK 호출**: `openai_service.py`에 mock/real 인터페이스를 만들고, mock으로 응답 형식 확인
-3. **Function Calling**: `get_weather` tool 스키마를 정의하고, mock이 SDK 형식의 `function_call` 항목을 돌려주는지 확인
-4. **LangGraph StateGraph**: `llm` 노드 → 조건부 엣지 → `tools` 노드 → `llm` 루프
-5. **Tool 실행 및 결과 반환**: `function_call_output` 항목(`call_id` 포함)을 State에 추가하고 최종 답변 생성. 오류도 문자열로 LLM에 돌려준다
-6. **테스트 및 문서화**: pytest(격자 변환, tool, 라우팅 로직, mock LLM), README에 아키텍처와 Before/After 정리
-7. **Streamlit UI** (`app.py`): 기능 구현의 가장 마지막에 한다
-8. **최종 점검**: `LLM_MODE=real`로 실제 OpenAI를 호출해 전체 흐름 확인
+**완료 (MVP)**: 구조 정리와 설정 → OpenAI SDK 호출(mock) → Function Calling → LangGraph StateGraph → Tool 실행과 결과 반환 → 최근 6개 메시지 제한 → README
+
+**남은 단계** (2026-12-25에 순서를 다시 정함. Streamlit은 맨 마지막)
+1. **pytest 작성과 실행**: 지역 조회, 날씨 Tool, service, 그래프. mock만 쓰고 네트워크는 막는다
+2. **제공자 선택과 Gemini 어댑터**: `LLM_PROVIDER=groq|gemini|openai`. 그래프와 tool은 바꾸지 않는다
+3. **Groq/Gemini 실제 연결**: service 단독으로 단순 호출
+4. **Tool Calling 왕복 검증**: service 단독으로 function_call → 실행 → function_call_output → 최종 답변
+5. **LangGraph 통합 테스트**: 실제 LLM으로 그래프 전체 실행 (`pytest -m real`)
+6. **오류 분석과 README 업데이트**
+7. **Streamlit UI** (`app.py`)
+8. (선택) **OpenAI로 전환**: 유료 키가 있을 때만
 
 ## 6. 규칙
 - Python 3.10+. 의존성은 `requirements.txt`에 적고, 핵심 패키지는 버전 하한을 명시한다 (`openai`, `langgraph`, `python-dotenv`, `requests`, `pytest`, `streamlit`).
@@ -113,5 +116,10 @@
 - tool은 예외를 던지지 않고 항상 dict를 반환한다. `status`는 `ok` / `ambiguous`(candidates) / `not_found`(suggestions) / `error`(message) 중 하나다.
 - `ambiguous`면 LLM이 사용자에게 되묻는다. 이 판단은 tool이 아니라 LLM 몫이다.
 - 격자 파일을 갱신할 때는 새 xlsx를 `data/`에 넣고 `scripts/build_grid_csv.py`를 실행한다.
-- 실제 LLM 호출은 전체를 다 만든 뒤 **최종 점검 단계**에서 한다. 그 전에는 `LLM_MODE=real`로 실행하지 않는다.
+- 실제 LLM 호출은 남은 단계 3부터 한다. 그 전에는 `LLM_MODE=real`로 실행하지 않는다.
+- **제공자** (남은 단계 2에서 구현): 경로는 `mock → groq / gemini → openai`
+  - groq: Responses API 그대로 쓴다. `store`, `include`, `previous_response_id`는 미지원이라 보내지 않는다.
+  - gemini: OpenAI 호환 엔드포인트가 Chat Completions만 지원한다. 그래서 `services/chat_completions_adapter.py`에서 Responses 형식으로 변환한다. 그래프는 Gemini 응답도 똑같은 `Response`로 받는다.
+  - 무료 한도가 작아서(Groq gpt-oss 10 RPM / 100 RPD) 실제 호출은 최소한으로 하고, 호출 횟수를 기록한다.
+  - pytest에서 실제 LLM을 부르는 테스트는 `@pytest.mark.real`로 표시한다. 기본 실행에서는 제외한다.
 - 커밋은 사용자가 요청할 때만 한다. 작업 브랜치는 `aiagent`다.

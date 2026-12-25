@@ -9,3 +9,6 @@ audio.py
 notebooks/
 *.wav
 *.mp3
+
+# 일회성 작업 지침 (로컬 보관)
+docs/
