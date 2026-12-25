@@ -14,6 +14,7 @@ Tool 계층은 LLM도 LangGraph도 모르는 순수 Python 함수다.
 import logging
 import math
 from datetime import datetime, timedelta
+from urllib.parse import quote, quote_plus
 
 import requests
 
@@ -124,15 +125,30 @@ def fetch_ultra_srt_ncst(nx: int, ny: int, base_date: str, base_time: str) -> di
     }
     logger.debug("[TOOL] KMA 요청 nx=%s ny=%s base=%s %s", nx, ny, base_date, base_time)
 
+    # 에러 메시지는 tool 결과로 LLM에 그대로 넘어가고, LLM은 그걸 답변에 옮길 수 있다.
+    # requests의 예외 메시지에는 serviceKey가 든 요청 URL 전체가 들어 있으므로 str(e)를 메시지에 넣지 않는다.
+    # 자세한 내용은 키를 가린 채로 DEBUG 로그에만 남긴다.
+
+    # 1) 요청: 타임아웃/연결 실패 등은 상태 코드가 없으므로 예외 종류만 알린다
     try:
         response = requests.get(settings.weather_api_url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
-        response.raise_for_status()
-        data = response.json()
     except requests.RequestException as e:
-        raise WeatherAPIError(f"기상청 API 요청 실패: {e}") from e
-    except ValueError as e:
+        logger.debug("[TOOL] KMA 요청 실패: %s", _redact(str(e)))
+        raise WeatherAPIError(f"기상청 API 요청 실패 ({type(e).__name__})") from None
+
+    # 2) 상태 코드 (예: 401 = 서비스 키 오류)
+    if not response.ok:
+        logger.debug("[TOOL] KMA HTTP %s: %s", response.status_code, _redact(response.text[:300]))
+        raise WeatherAPIError(f"기상청 API 요청 실패 (HTTP {response.status_code})")
+
+    # 3) JSON 파싱. requests 2.27+에서는 JSONDecodeError가 RequestException의 하위 클래스라서,
+    #    1)과 같은 try에 두면 이 분기가 1)의 except에 먼저 잡힌다. 그래서 단계를 나눈다.
+    try:
+        data = response.json()
+    except ValueError:
         # 키가 틀리면 기상청이 JSON 대신 XML 에러 문서를 돌려주는 경우가 있다
-        raise WeatherAPIError(f"기상청 API 응답이 JSON이 아닙니다: {response.text[:200]}") from e
+        logger.debug("[TOOL] KMA 비JSON 응답: %s", _redact(response.text[:300]))
+        raise WeatherAPIError("기상청 API 응답이 JSON이 아닙니다. 서비스 키와 요청 값을 확인하세요.") from None
 
     header = data.get("response", {}).get("header", {})
     if header.get("resultCode") != "00":
@@ -140,6 +156,16 @@ def fetch_ultra_srt_ncst(nx: int, ny: int, base_date: str, base_time: str) -> di
 
     items = data["response"]["body"]["items"]["item"]
     return {item["category"]: item["obsrValue"] for item in items}
+
+
+def _redact(text: str) -> str:
+    """로그에 남기기 전에 서비스 키를 *** 로 가린다 (원문과 URL 인코딩된 형태 모두)."""
+    key = settings.weather_api_key
+    if not key:
+        return text
+    for form in {key, quote(key, safe=""), quote_plus(key)}:
+        text = text.replace(form, "***")
+    return text
 
 
 def get_base_time_for_ncst(now: datetime | None = None) -> tuple[str, str]:

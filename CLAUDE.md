@@ -89,6 +89,7 @@
   - LLM: `LLM_MODE`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL`(선택)
   - 기상청: `WEATHER_API_KEY`, `GET_KOREA_WEATHER` (기존 이름 유지)
 - `.env`와 API 키는 절대 커밋하지 않는다.
+  - 커밋 전에 `git diff --cached`로 `.env.example`의 값이 모두 비어 있는지 확인한다. (2026-12-25에 `.env.example`에 들어간 기상청 키가 push돼서, 키를 재발급하고 히스토리를 다시 썼다)
 
 ## 7. LLM 연결 방식 (Azure 관련 규칙을 대체)
 - **Azure OpenAI는 더 이상 쓰지 않는다** (구독 종료). 일반 `OpenAI` 클라이언트를 쓴다.
