@@ -10,14 +10,23 @@ CLI 진입점: 터미널에서 날씨 AI Agent와 대화한다.
 
 from langgraph.errors import GraphRecursionError
 
+from common.retry import RetryEvent, set_retry_notifier
 from config.settings import settings, setup_logging
 from graph import ask, new_chat_graph
+from services.openai_service import LLMError
 
 EXIT_WORDS = {"그만", "그만해", "종료", "끝", "stop", "exit", "quit"}
 
 
+def print_retry_notice(event: RetryEvent) -> None:
+    """재시도 중 간단한 진행 안내. 오류 내용은 로그에 남기고, 화면에는 기다려 달라는 말만 보여 준다."""
+    print(f"   ⏳ {event.name} 응답이 원활하지 않아 다시 시도하는 중이에요... "
+          f"({event.attempt}/{event.max_retries})")
+
+
 def main():
     setup_logging()
+    set_retry_notifier(print_retry_notice)
     graph = new_chat_graph()
 
     print(f"🌦️ 기상청 날씨 AI Agent입니다. (LLM_MODE={settings.llm_mode})")
@@ -39,6 +48,10 @@ def main():
             answer = ask(graph, user_input, thread_id="cli")
         except GraphRecursionError:
             answer = "처리 단계가 너무 많아 중단했어요. 질문을 바꿔서 다시 시도해 주세요."
+        except LLMError as e:
+            # LLM 쪽 최종 실패. 기상청 오류는 예외가 아니라 tool 결과(status: error)로 LLM에 전달되어
+            # LLM이 '기상청 API 요청 실패'라고 답한다. 그래서 두 오류는 문구로 구분된다.
+            answer = str(e)
 
         print("bot:", answer)
         print("-" * 50)

@@ -9,6 +9,7 @@ Tool 계층은 LLM도 LangGraph도 모르는 순수 Python 함수다.
 - 9개 도시 좌표 딕셔너리 → 기상청 공식 격자 파일로 전국 지역명 조회 (location_resolver)
 - 사람에게 보여줄 문장을 만들어 반환 → 구조화된 dict 반환 (문장은 LLM이 만든다)
 - print 디버깅 → logging, 요청 timeout 추가, API 오류를 dict로 반환
+- 일시적 오류(timeout, 연결 실패, 408/429/5xx, 기상청 일시 오류 코드)는 common.retry로 최대 2회 재시도
 """
 
 import logging
@@ -18,12 +19,23 @@ from urllib.parse import quote, quote_plus
 
 import requests
 
+from common.retry import RetryDecision, RetryPolicy, call_with_retry, parse_retry_after
 from config.settings import settings
 from tools.location_resolver import resolve_location
 
 logger = logging.getLogger(__name__)
 
-REQUEST_TIMEOUT_SECONDS = 10
+# (연결 timeout, 읽기 timeout). 연결이 3초 안에 안 되면 서버가 닿지 않는 것이므로 빨리 포기하고 재시도한다.
+REQUEST_TIMEOUT_SECONDS = (3, 7)
+KMA_RETRY_POLICY = RetryPolicy(name="기상청 API", max_retries=2)
+
+# 재시도하면 나아질 수 있는 HTTP 상태
+RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
+
+# 공공데이터포털 resultCode 중 일시적인 것만 재시도한다.
+#   02 DB_ERROR, 04 HTTP_ERROR, 05 SERVICETIME_OUT
+# 나머지(03 NODATA, 10/11 잘못된 파라미터, 20/30/31 키·권한, 22 일일 한도 초과 등)는 다시 보내도 결과가 같다.
+RETRYABLE_RESULT_CODES = {"02", "04", "05"}
 
 # 강수 형태(PTY) 코드 → 설명
 PTY_CODE = {
@@ -105,7 +117,23 @@ def get_weather(location: str) -> dict:
 # 기상청 API 호출
 # ==========================
 class WeatherAPIError(Exception):
-    """기상청 API 호출 실패 (설정 누락, 네트워크 오류, 응답 오류 코드)."""
+    """기상청 API 호출 실패 (설정 누락, 네트워크 오류, 응답 오류 코드).
+
+    retryable/reason/retry_after는 재시도 판단(classify_weather_error)에 쓴다. 메시지에는 키를 넣지 않는다.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False, reason: str = "",
+                 retry_after: float | None = None):
+        super().__init__(message)
+        self.retryable = retryable
+        self.reason = reason or message
+        self.retry_after = retry_after
+
+
+def classify_weather_error(e: Exception) -> RetryDecision:
+    if isinstance(e, WeatherAPIError):
+        return RetryDecision(e.retryable, e.reason, e.retry_after)
+    return RetryDecision(False, type(e).__name__)
 
 
 def fetch_ultra_srt_ncst(nx: int, ny: int, base_date: str, base_time: str) -> dict[str, str]:
@@ -125,6 +153,16 @@ def fetch_ultra_srt_ncst(nx: int, ny: int, base_date: str, base_time: str) -> di
     }
     logger.debug("[TOOL] KMA 요청 nx=%s ny=%s base=%s %s", nx, ny, base_date, base_time)
 
+    try:
+        return call_with_retry(lambda: _request_ncst_once(params), KMA_RETRY_POLICY, classify_weather_error)
+    except WeatherAPIError as e:
+        if e.retryable:  # 재시도까지 다 했는데 실패: 잠시 뒤에 다시 물어보면 될 수 있다고 알린다
+            raise WeatherAPIError(f"{e} - 잠시 후 다시 시도해 주세요.", retryable=False) from None
+        raise
+
+
+def _request_ncst_once(params: dict) -> dict[str, str]:
+    """기상청에 한 번 요청한다. 실패하면 재시도할 만한 오류인지 표시한 WeatherAPIError를 던진다."""
     # 에러 메시지는 tool 결과로 LLM에 그대로 넘어가고, LLM은 그걸 답변에 옮길 수 있다.
     # requests의 예외 메시지에는 serviceKey가 든 요청 URL 전체가 들어 있으므로 str(e)를 메시지에 넣지 않는다.
     # 자세한 내용은 키를 가린 채로 DEBUG 로그에만 남긴다.
@@ -134,12 +172,18 @@ def fetch_ultra_srt_ncst(nx: int, ny: int, base_date: str, base_time: str) -> di
         response = requests.get(settings.weather_api_url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
     except requests.RequestException as e:
         logger.debug("[TOOL] KMA 요청 실패: %s", _redact(str(e)))
-        raise WeatherAPIError(f"기상청 API 요청 실패 ({type(e).__name__})") from None
+        # Timeout(ConnectTimeout/ReadTimeout), ConnectionError만 일시적이다. 잘못된 URL 등은 재시도하지 않는다.
+        retryable = isinstance(e, (requests.Timeout, requests.ConnectionError))
+        raise WeatherAPIError(f"기상청 API 요청 실패 ({type(e).__name__})",
+                              retryable=retryable, reason=type(e).__name__) from None
 
     # 2) 상태 코드 (예: 401 = 서비스 키 오류)
     if not response.ok:
         logger.debug("[TOOL] KMA HTTP %s: %s", response.status_code, _redact(response.text[:300]))
-        raise WeatherAPIError(f"기상청 API 요청 실패 (HTTP {response.status_code})")
+        retryable = response.status_code in RETRYABLE_STATUS
+        raise WeatherAPIError(f"기상청 API 요청 실패 (HTTP {response.status_code})",
+                              retryable=retryable, reason=f"HTTP {response.status_code}",
+                              retry_after=parse_retry_after(getattr(response, "headers", None)) if retryable else None)
 
     # 3) JSON 파싱. requests 2.27+에서는 JSONDecodeError가 RequestException의 하위 클래스라서,
     #    1)과 같은 try에 두면 이 분기가 1)의 except에 먼저 잡힌다. 그래서 단계를 나눈다.
@@ -150,9 +194,12 @@ def fetch_ultra_srt_ncst(nx: int, ny: int, base_date: str, base_time: str) -> di
         logger.debug("[TOOL] KMA 비JSON 응답: %s", _redact(response.text[:300]))
         raise WeatherAPIError("기상청 API 응답이 JSON이 아닙니다. 서비스 키와 요청 값을 확인하세요.") from None
 
+    # 4) 기상청은 오류도 HTTP 200으로 보내고 본문의 resultCode로 알린다
     header = data.get("response", {}).get("header", {})
-    if header.get("resultCode") != "00":
-        raise WeatherAPIError(f"기상청 API 오류: {header.get('resultCode')} / {header.get('resultMsg')}")
+    code = header.get("resultCode")
+    if code != "00":
+        raise WeatherAPIError(f"기상청 API 오류: {code} / {header.get('resultMsg')}",
+                              retryable=code in RETRYABLE_RESULT_CODES, reason=f"resultCode {code}")
 
     items = data["response"]["body"]["items"]["item"]
     return {item["category"]: item["obsrValue"] for item in items}

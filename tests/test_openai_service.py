@@ -236,8 +236,139 @@ def test_client_has_timeout_and_retries(monkeypatch, use_settings):
     svc._get_client.cache_clear()  # lru_cache로 만들어 둔 client가 있으면 지운다
     try:
         client = svc._get_client()
-        assert client.timeout == 30
-        assert client.max_retries == 3
+        assert client.timeout == 15
+        assert client.max_retries == 0  # SDK 재시도는 끄고 common.retry로 직접 재시도한다
         assert str(client.base_url).startswith("https://api.groq.com/openai/v1")
     finally:
         svc._get_client.cache_clear()  # 다른 테스트에 테스트용 client가 남지 않게 한다
+
+
+# ---- 재시도 정책: timeout/연결/408/429/5xx/일시적 빈 응답만 1회, 최종 실패는 LLMError ----
+import httpx2  # noqa: E402  (openai SDK가 쓰는 HTTP 라이브러리. 오류 객체를 만들 때만 쓴다)
+import openai  # noqa: E402
+
+_REQUEST = httpx2.Request("POST", "https://llm.invalid/v1/responses")
+
+
+def _status_error(code, headers=None):
+    response = httpx2.Response(code, headers=headers or {}, request=_REQUEST)
+    return openai.APIStatusError(f"HTTP {code}", response=response, body=None)
+
+
+def _ok():
+    return svc._build_response([svc._text_item("ok")], None)
+
+
+def _empty(status="completed", incomplete_reason=None):
+    response = svc._build_response([], None)
+    update = {"status": status}
+    if incomplete_reason:
+        update["incomplete_details"] = {"reason": incomplete_reason}
+    return response.model_copy(update=update)
+
+
+class ScriptedClient:
+    """responses.create가 outcomes를 순서대로 돌려주거나(Response) 던진다(예외)."""
+
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = 0
+        self.responses = self
+
+    def create(self, **kwargs):
+        outcome = self.outcomes[self.calls]
+        self.calls += 1
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+@pytest.fixture
+def scripted(monkeypatch, use_settings):
+    def _use(*outcomes):
+        use_settings(llm_mode="real", llm_provider="groq", groq_api_key="gsk-test")
+        client = ScriptedClient(*outcomes)
+        monkeypatch.setattr(svc, "_get_client", lambda: client)
+        return client
+
+    return _use
+
+
+@pytest.mark.parametrize(
+    "transient",
+    [
+        openai.APITimeoutError(request=_REQUEST),
+        openai.APIConnectionError(request=_REQUEST),
+        _status_error(408), _status_error(429), _status_error(500),
+        _status_error(502), _status_error(503), _status_error(504),
+    ],
+)
+def test_llm_transient_error_retried_once(scripted, retry_sleeps, transient):
+    client = scripted(transient, _ok())
+    assert svc.create_response([_user("안녕")]).output_text == "ok"
+    assert client.calls == 2
+    assert retry_sleeps == [1.0]
+
+
+def test_llm_gives_up_after_one_retry(scripted, retry_sleeps):
+    client = scripted(_status_error(503), _status_error(503))
+    with pytest.raises(svc.LLMError) as exc:
+        svc.create_response([_user("안녕")])
+    assert client.calls == 2
+    assert exc.value.kind == "unavailable"
+
+
+@pytest.mark.parametrize(
+    "code, kind",
+    [(400, "bad_request"), (401, "auth"), (403, "auth"), (404, "not_found"), (422, "bad_request")],
+)
+def test_llm_permanent_error_not_retried(scripted, retry_sleeps, code, kind):
+    client = scripted(_status_error(code))
+    with pytest.raises(svc.LLMError) as exc:
+        svc.create_response([_user("안녕")])
+    assert client.calls == 1
+    assert retry_sleeps == []
+    assert exc.value.kind == kind
+    assert f"HTTP {code}" in str(exc.value)
+
+
+def test_llm_429_uses_retry_after(scripted, retry_sleeps):
+    scripted(_status_error(429, {"retry-after": "2"}), _ok())
+    svc.create_response([_user("안녕")])
+    assert retry_sleeps == [2.0]
+
+
+def test_llm_429_with_long_retry_after_fails_fast(scripted, retry_sleeps):
+    client = scripted(_status_error(429, {"retry-after": "30"}), _ok())
+    with pytest.raises(svc.LLMError) as exc:
+        svc.create_response([_user("안녕")])
+    assert client.calls == 1  # 30초는 최대 대기 5초보다 길다 → 기다리지 않고 안내한다
+    assert exc.value.kind == "rate_limit"
+
+
+def test_llm_empty_completed_response_retried_once(scripted, retry_sleeps):
+    client = scripted(_empty(), _ok())
+    assert svc.create_response([_user("안녕")]).output_text == "ok"
+    assert client.calls == 2
+
+
+def test_llm_incomplete_empty_response_not_retried(scripted, retry_sleeps):
+    client = scripted(_empty("incomplete", "max_output_tokens"), _ok())
+    with pytest.raises(svc.LLMError) as exc:
+        svc.create_response([_user("안녕")])
+    assert client.calls == 1
+    assert exc.value.kind == "empty"
+
+
+def test_llm_function_call_without_text_is_not_empty(scripted, retry_sleeps):
+    call = svc._build_response([svc._function_call_item("get_weather", {"location": "서울"})], TOOL_SCHEMAS)
+    client = scripted(call)
+    assert svc.create_response([_user("서울 날씨")], tools=TOOL_SCHEMAS).output[0].type == "function_call"
+    assert client.calls == 1
+
+
+def test_llm_error_message_has_no_api_key(scripted):
+    scripted(_status_error(401))
+    with pytest.raises(svc.LLMError) as exc:
+        svc.create_response([_user("안녕")])
+    assert "gsk-test" not in str(exc.value)

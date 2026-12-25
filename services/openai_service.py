@@ -15,9 +15,11 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
 
+import openai
 from openai import OpenAI
 from openai.types.responses import Response
 
+from common.retry import RetryDecision, RetryPolicy, call_with_retry, parse_retry_after
 from config.settings import settings
 from services import chat_completions_adapter as chat_adapter
 
@@ -27,9 +29,14 @@ logger = logging.getLogger(__name__)
 DEFAULT_TEMPERATURE = 0.3
 
 # SDK 기본값(timeout 600초, 재시도 2회)이면 제공자가 느리거나 한도에 걸렸을 때 사용자가 몇 분씩 기다린다.
-# 요청 한 번은 최대 30초, 실패(연결 오류, 408/409/429/5xx)하면 SDK가 간격을 늘려 가며 최대 3번 더 시도한다.
-REQUEST_TIMEOUT_SECONDS = 30
-MAX_RETRIES = 3
+# 요청 한 번은 최대 15초, 일시적 오류일 때만 1회 더 시도한다 (LLM 재시도 정책).
+# SDK 내장 재시도는 끄고(max_retries=0) common.retry로 직접 재시도한다. 대상과 횟수, 로그를 우리가 정하기 위해서다.
+REQUEST_TIMEOUT_SECONDS = 15
+SDK_MAX_RETRIES = 0
+LLM_RETRY_POLICY = RetryPolicy(name="LLM", max_retries=1)
+
+# 재시도하면 나아질 수 있는 HTTP 상태: 요청 시간 초과, 한도 초과, 서버 쪽 오류
+RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 
 
 # ==========================
@@ -77,7 +84,7 @@ def create_response(
                  settings.llm_mode, settings.llm_provider, len(input_items), len(tools or []))
 
     if settings.llm_mode == "real":
-        return _real_response(input_items, tools, instructions)
+        return _real_response_with_retry(input_items, tools, instructions)
     return _mock_response(input_items, tools, instructions)
 
 
@@ -88,6 +95,80 @@ def to_input_items(response: Response) -> list[dict]:
     (reasoning 모델이라면) reasoning 항목까지 그대로 넘겨야 모델이 흐름을 이어간다.
     """
     return [item.model_dump(exclude_none=True) for item in response.output]
+
+
+# ==========================
+# 오류: 바깥(main.py, app.py)은 LLMError 하나만 잡으면 된다
+# ==========================
+class LLMError(Exception):
+    """LLM 호출이 (재시도까지 해 보고) 최종 실패했다. str(e)는 사용자에게 보여줄 안내 문구다."""
+
+    def __init__(self, kind: str, user_message: str):
+        super().__init__(user_message)
+        self.kind = kind  # auth / not_found / bad_request / rate_limit / unavailable / empty / unknown
+
+
+class EmptyResponseError(Exception):
+    """응답은 왔지만 텍스트도 tool 호출도 없다. transient=True면 일시적 오류로 보고 재시도한다."""
+
+    def __init__(self, reason: str, transient: bool):
+        super().__init__(reason)
+        self.reason = reason
+        self.transient = transient
+
+
+def classify_llm_error(e: Exception) -> RetryDecision:
+    """예외를 보고 재시도할지 정한다. APITimeoutError는 APIConnectionError의 하위 클래스라 먼저 검사한다."""
+    if isinstance(e, openai.APITimeoutError):
+        return RetryDecision(True, "timeout")
+    if isinstance(e, openai.APIConnectionError):
+        return RetryDecision(True, "connection error")
+    if isinstance(e, openai.APIStatusError):
+        retryable = e.status_code in RETRYABLE_STATUS
+        retry_after = parse_retry_after(e.response.headers) if retryable else None
+        return RetryDecision(retryable, f"HTTP {e.status_code}", retry_after)
+    if isinstance(e, EmptyResponseError):
+        return RetryDecision(e.transient, f"empty response ({e.reason})")
+    return RetryDecision(False, type(e).__name__)  # 우리 코드의 버그 등: 재시도해도 같다
+
+
+def to_llm_error(e: Exception) -> LLMError:
+    """최종 실패한 예외를 사용자 안내 문구가 담긴 LLMError로 바꾼다. 키나 요청 내용은 문구에 넣지 않는다."""
+    if isinstance(e, openai.APITimeoutError):
+        return LLMError("unavailable", "[LLM 오류] 응답 시간이 초과됐어요. 잠시 후 다시 시도해 주세요.")
+    if isinstance(e, openai.APIConnectionError):
+        return LLMError("unavailable", "[LLM 오류] LLM 서버에 연결하지 못했어요. 네트워크를 확인하고 다시 시도해 주세요.")
+    if isinstance(e, openai.APIStatusError):
+        code = e.status_code
+        if code in (401, 403):
+            return LLMError("auth", f"[LLM 오류] 인증에 실패했어요. API 키와 권한을 확인해 주세요. (HTTP {code})")
+        if code == 404:
+            return LLMError("not_found", "[LLM 오류] 모델이나 주소를 찾지 못했어요. "
+                                         "LLM_MODEL, OPENAI_BASE_URL 설정을 확인해 주세요. (HTTP 404)")
+        if code == 429:
+            return LLMError("rate_limit", "[LLM 오류] 사용 한도에 도달했어요. 잠시 후 다시 시도해 주세요. (HTTP 429)")
+        if code in RETRYABLE_STATUS:
+            return LLMError("unavailable", f"[LLM 오류] LLM 서버에 문제가 있어요. 잠시 후 다시 시도해 주세요. (HTTP {code})")
+        return LLMError("bad_request", f"[LLM 오류] 요청 형식이 올바르지 않아요. 모델 이름과 요청 설정을 확인해 주세요. (HTTP {code})")
+    if isinstance(e, EmptyResponseError):
+        return LLMError("empty", "[LLM 오류] 답변이 비어 있어요. 질문을 조금 바꿔서 다시 시도해 주세요.")
+    return LLMError("unknown", f"[LLM 오류] 알 수 없는 오류가 발생했어요. ({type(e).__name__})")
+
+
+def check_not_empty(response: Response) -> Response:
+    """빈 응답이면 원인을 진단해 EmptyResponseError를 던진다.
+
+    - incomplete(출력 토큰 한도, 콘텐츠 필터): 같은 요청을 다시 보내도 결과가 같다 → 재시도 안 함
+    - failed, 또는 completed인데 비어 있음: 서버 쪽 일시적 문제일 수 있다 → 1회 재시도
+    reasoning 항목만 있는 응답도 비어 있는 것으로 본다 (사용자에게 줄 답도, 실행할 tool도 없다).
+    """
+    has_tool_call = any(item.type == "function_call" for item in response.output)
+    if response.output_text.strip() or has_tool_call:
+        return response
+    if response.status == "incomplete":
+        reason = getattr(response.incomplete_details, "reason", None) or "unknown"
+        raise EmptyResponseError(f"incomplete: {reason}", transient=False)
+    raise EmptyResponseError(f"status={response.status}", transient=True)
 
 
 # ==========================
@@ -110,7 +191,22 @@ def _client_config() -> tuple[str | None, str | None]:
 def _get_client() -> OpenAI:
     api_key, base_url = _client_config()
     return OpenAI(api_key=api_key, base_url=base_url,
-                  timeout=REQUEST_TIMEOUT_SECONDS, max_retries=MAX_RETRIES)
+                  timeout=REQUEST_TIMEOUT_SECONDS, max_retries=SDK_MAX_RETRIES)
+
+
+def _real_response_with_retry(
+    input_items: list[dict],
+    tools: list[dict] | None,
+    instructions: str | None,
+) -> Response:
+    """실제 호출 + 빈 응답 검사를 한 번의 시도로 묶어 재시도한다. 최종 실패하면 LLMError를 던진다."""
+    def attempt() -> Response:
+        return check_not_empty(_real_response(input_items, tools, instructions))
+
+    try:
+        return call_with_retry(attempt, LLM_RETRY_POLICY, classify_llm_error)
+    except Exception as e:
+        raise to_llm_error(e) from e
 
 
 def _real_response(

@@ -1,9 +1,10 @@
 """
 pytest 공통 설정.
 
-안전장치 두 가지 (모든 테스트에 자동 적용):
+안전장치 세 가지 (모든 테스트에 자동 적용):
 1. 설정을 테스트용 mock 설정으로 바꾼다. .env에 LLM_MODE=real이나 실제 키가 있어도 테스트는 쓰지 않는다.
 2. requests.get을 막는다. 테스트가 fake_kma로 가짜 응답을 넣었을 때만 응답이 돌아온다.
+3. 재시도 대기(sleep)를 실제로 하지 않고, 기다리려던 시간만 기록한다 (retry_sleeps fixture).
 
 단, @pytest.mark.real 테스트(tests/test_real_llm.py)는 실제 LLM과 기상청을 부르는 것이 목적이라 둘 다 끈다.
 """
@@ -14,6 +15,7 @@ from dataclasses import replace
 import pytest
 import requests
 
+import common.retry as retry
 import services.openai_service as openai_service
 import tools.weather_tool as weather_tool
 from config.settings import Settings
@@ -70,12 +72,22 @@ def block_network(request, monkeypatch):
     monkeypatch.setattr(requests, "get", _blocked)
 
 
+@pytest.fixture(autouse=True)
+def retry_sleeps(monkeypatch):
+    """재시도 사이 대기 시간을 기록만 한다. 예: 기상청 2회 재시도 → [1.0, 2.0]"""
+    sleeps: list[float] = []
+    monkeypatch.setattr(retry, "_sleep", sleeps.append)
+    monkeypatch.setattr(retry, "_notifier", None)
+    return sleeps
+
+
 class FakeResponse:
     """requests.Response 대신 쓰는 최소한의 가짜 응답."""
 
-    def __init__(self, status_code=200, body=None, text=None):
+    def __init__(self, status_code=200, body=None, text=None, headers=None):
         self.status_code = status_code
         self.ok = 200 <= status_code < 400
+        self.headers = headers or {}
         self._body = body
         self.text = text if text is not None else json.dumps(body or {}, ensure_ascii=False)
 
@@ -108,20 +120,23 @@ def kma_body(result_code="00", items=None):
 def fake_kma(monkeypatch):
     """
     기상청 응답을 가짜로 바꾼다. 반환된 함수로 응답(또는 던질 예외)을 정한다.
+    여러 개를 넘기면 호출 순서대로 하나씩 돌려주고, 마지막 것은 계속 반복한다 (재시도 테스트용).
     호출 기록(calls)으로 어떤 파라미터로 요청했는지도 확인할 수 있다.
     """
-    state = {"response": FakeResponse(body=kma_body()), "calls": []}
+    state = {"responses": [FakeResponse(body=kma_body())], "calls": []}
 
     def _get(url, params=None, timeout=None):
         state["calls"].append({"url": url, "params": params, "timeout": timeout})
-        if isinstance(state["response"], Exception):
-            raise state["response"]
-        return state["response"]
+        queue = state["responses"]
+        response = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(response, Exception):
+            raise response
+        return response
 
     monkeypatch.setattr(requests, "get", _get)
 
-    def _set(response):
-        state["response"] = response
+    def _set(*responses):
+        state["responses"] = list(responses)
 
     _set.calls = state["calls"]
     return _set

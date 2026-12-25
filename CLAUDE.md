@@ -44,6 +44,8 @@
 ├── services/
 │   ├── __init__.py
 │   └── openai_service.py   # 클라이언트 생성, responses.create 호출 (mock/real)
+├── common/
+│   └── retry.py            # 공통 재시도 (LLM, 기상청이 같이 씀)
 ├── config/
 │   └── settings.py         # .env 로드, 설정값을 한 곳에서 관리
 ├── tests/                  # pytest (외부 API는 mock)
@@ -83,7 +85,7 @@
 4. **Tool Calling 왕복 검증**: service 단독으로 function_call → 실행 → function_call_output → 최종 답변
 5. **LangGraph 통합 테스트**: 실제 LLM으로 그래프 전체 실행 (`pytest -m real`)
 6. **오류 분석과 README 업데이트**
-   - **Streamlit 전에 먼저**: 재시도 정책 세부 사항(재시도 횟수, timeout, 사용자 안내 문구)을 사용자와 논의한다. 사용자 요청(2026-12-26)이므로 이 단계에 오면 먼저 알린다.
+   - **재시도 정책 (완료, 2026-12-26 사용자 결정)**: 아래 9절. Streamlit에서는 `set_retry_notifier`로 재시도 안내를 화면에 연결한다.
 7. **Streamlit UI** (`app.py`)
 8. (선택) **OpenAI로 전환**: 유료 키가 있을 때만
 
@@ -121,7 +123,7 @@
   - 기본 모델: 2026-12-26에 `models.list()`로 `openai/gpt-oss-20b`(Groq), `gemini-flash-latest`(Gemini)가 실제로 있는 것을 확인했다.
   - Groq 특성 (남은 단계 3 확인): gpt-oss는 추론 모델이라 응답 output에 `reasoning` 항목이 함께 온다. `temperature`는 허용한다.
   - **Gemini는 보류 중**이다 (2026-12-26). 모델 목록 조회는 되고, 어댑터를 거친 단순 생성 요청 1회도 성공했다(output `['message']`). 하지만 응답까지 949.9초가 걸렸다(당시 SDK 기본 timeout 600초 → 재시도가 일어난 것으로 보임). 원인(한도, 재시도, 모델)을 조사하기 전까지 남은 단계 4~5는 Groq로만 진행한다.
-  - 클라이언트 설정: timeout 30초, 재시도 3회 (`REQUEST_TIMEOUT_SECONDS`, `MAX_RETRIES`). SDK 기본값은 600초, 2회다.
+  - 클라이언트 설정: timeout 15초, SDK 재시도 끔(`max_retries=0`). 재시도는 `common/retry.py`로 직접 한다 (9절). SDK 기본값은 600초, 2회다.
   - 무료 한도가 작아서(Groq gpt-oss 10 RPM / 100 RPD) 실제 호출은 최소한으로 하고, 호출 횟수를 기록한다.
   - pytest에서 실제 LLM을 부르는 테스트는 `@pytest.mark.real`로 표시한다. 기본 실행에서는 제외한다.
 
@@ -131,3 +133,18 @@
 - `ambiguous`면 LLM이 사용자에게 되묻는다. 이 판단은 tool이 아니라 LLM 몫이다.
 - 격자 파일을 갱신할 때는 새 xlsx를 `data/`에 넣고 `scripts/build_grid_csv.py`를 실행한다.
 - 커밋은 사용자가 요청할 때만 한다. 작업 브랜치는 `aiagent`다.
+
+## 9. 재시도 정책 (2026-12-26 사용자 결정)
+- 공통 (`common/retry.py`): 지수형 대기(1초 → 2초), Retry-After 우선(`retry-after-ms`도 읽음), **최대 대기 5초**(Retry-After가 더 길면 재시도하지 않고 바로 실패). 재시도마다 횟수와 오류 유형을 WARNING 로그로 남긴다. 예외 메시지(`str(e)`)는 로그에 넣지 않는다 (키 노출 방지).
+- SDK 내장 재시도는 끈다. 재시도가 두 군데서 겹치면 실제 횟수를 알 수 없다.
+- LLM (`services/openai_service.py`): timeout 15초, 재시도 1회.
+  - 대상: timeout, 연결 오류, HTTP 408/429/500/502/503/504
+  - 제외: 400/401/403/404/422 등 (모델명, 요청 스키마, 인증, 권한)
+  - 빈 응답(텍스트도 function_call도 없음): `incomplete`(토큰 한도, 필터)는 재시도 안 함, `completed`인데 비었거나 `failed`면 1회 재시도
+  - 최종 실패는 `LLMError`(kind + 사용자 안내 문구)로 바꿔 던진다. 진입점(main.py, app.py)은 `LLMError`만 잡는다.
+- 기상청 (`tools/weather_tool.py`): timeout (연결 3초, 읽기 7초), 재시도 2회.
+  - 대상: Timeout, ConnectionError, HTTP 408/429/500/502/503/504, resultCode 02/04/05
+  - 제외: HTTP 400/401/403/404, 비JSON 응답(키 오류), resultCode 03/10/11/20/22/30/31 등
+  - 최종 실패도 예외가 아니라 tool 결과 `status: error`로 LLM에 넘긴다. 일시적 오류면 메시지 끝에 "잠시 후 다시 시도해 주세요"를 붙인다.
+- 사용자 안내: 재시도 중에는 `set_retry_notifier`로 등록한 함수가 짧게 알린다. 최종 실패 문구는 LLM은 `[LLM 오류]`, 기상청은 `기상청 API ...`로 시작해 구분한다. 잘못된 입력(ambiguous, not_found)은 재시도 없이 LLM이 입력을 고쳐 달라고 안내한다.
+- pytest는 `retry_sleeps` fixture(autouse)로 실제로 기다리지 않고 대기 시간만 기록한다.

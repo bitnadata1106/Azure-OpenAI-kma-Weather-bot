@@ -62,7 +62,7 @@ def test_fetch_ok_and_request_params(fake_kma):
     call = fake_kma.calls[0]
     assert call["params"]["nx"] == 60 and call["params"]["ny"] == 127
     assert call["params"]["dataType"] == "JSON"
-    assert call["timeout"] == 10  # timeout 없이 요청하지 않는다
+    assert call["timeout"] == (3, 7)  # (연결, 읽기) timeout 없이 요청하지 않는다
 
 
 @pytest.mark.parametrize(
@@ -139,3 +139,67 @@ def test_schema_is_responses_api_format():
 
 def test_registry_matches_schemas():
     assert {s["name"] for s in TOOL_SCHEMAS} == set(TOOLS)
+
+
+# ---- 재시도 정책: timeout/연결/408/429/5xx/일시적 resultCode만 최대 2회 ----
+@pytest.mark.parametrize(
+    "transient",
+    [
+        requests.exceptions.ConnectTimeout("connect timeout"),
+        requests.exceptions.ReadTimeout("read timeout"),
+        requests.exceptions.ConnectionError("conn"),
+        FakeResponse(status_code=503, text="unavailable"),
+        FakeResponse(status_code=429, text="too many"),
+        FakeResponse(body=kma_body(result_code="05")),  # SERVICETIME_OUT
+    ],
+)
+def test_transient_error_is_retried_then_succeeds(fake_kma, retry_sleeps, transient):
+    fake_kma(transient, FakeResponse(body=kma_body()))
+    assert fetch_ultra_srt_ncst(60, 127, "20261225", "1300")["T1H"] == "2.1"
+    assert len(fake_kma.calls) == 2
+    assert retry_sleeps == [1.0]
+
+
+def test_gives_up_after_two_retries_and_says_try_later(fake_kma, retry_sleeps):
+    fake_kma(FakeResponse(status_code=502, text="bad gateway"))
+    with pytest.raises(WeatherAPIError, match="HTTP 502.*잠시 후 다시 시도"):
+        fetch_ultra_srt_ncst(60, 127, "20261225", "1300")
+    assert len(fake_kma.calls) == 3  # 첫 시도 + 재시도 2회
+    assert retry_sleeps == [1.0, 2.0]
+
+
+@pytest.mark.parametrize(
+    "permanent",
+    [
+        FakeResponse(status_code=400, text="bad request"),
+        FakeResponse(status_code=401, text="unauthorized"),
+        FakeResponse(status_code=404, text="not found"),
+        FakeResponse(status_code=200, text="<xml>SERVICE_KEY_IS_NOT_REGISTERED_ERROR</xml>"),  # 키 오류(비JSON)
+        FakeResponse(body=kma_body(result_code="10")),  # 잘못된 파라미터
+        FakeResponse(body=kma_body(result_code="30")),  # 등록되지 않은 키
+        FakeResponse(body=kma_body(result_code="22")),  # 일일 한도 초과: 다시 보내도 같다
+        FakeResponse(body=kma_body(result_code="03")),  # NODATA
+    ],
+)
+def test_permanent_error_is_not_retried(fake_kma, retry_sleeps, permanent):
+    fake_kma(permanent)
+    with pytest.raises(WeatherAPIError) as exc:
+        fetch_ultra_srt_ncst(60, 127, "20261225", "1300")
+    assert len(fake_kma.calls) == 1
+    assert retry_sleeps == []
+    assert "잠시 후" not in str(exc.value)  # 다시 시도해도 안 되는 오류에 '잠시 후'라고 안내하지 않는다
+
+
+def test_kma_retry_after_header_is_used(fake_kma, retry_sleeps):
+    fake_kma(FakeResponse(status_code=429, text="slow down", headers={"Retry-After": "4"}),
+             FakeResponse(body=kma_body()))
+    fetch_ultra_srt_ncst(60, 127, "20261225", "1300")
+    assert retry_sleeps == [4.0]
+
+
+def test_retry_log_never_leaks_key(fake_kma, caplog):
+    fake_kma(requests.exceptions.ConnectionError(f"url=?serviceKey={FAKE_WEATHER_KEY}"))
+    with caplog.at_level("DEBUG"), pytest.raises(WeatherAPIError):
+        fetch_ultra_srt_ncst(60, 127, "20261225", "1300")
+    assert "[RETRY] 기상청 API: ConnectionError" in caplog.text
+    assert FAKE_WEATHER_KEY not in caplog.text

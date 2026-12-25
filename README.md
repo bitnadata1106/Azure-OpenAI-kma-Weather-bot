@@ -47,7 +47,7 @@ bot:  전주(전북특별자치도 전주시)의 현재 날씨는 다음과 같�
 | 대화 기억 | 전역 변수 `messages` | State와 `thread_id`별 checkpointer |
 | 지원 지역 | 9개 도시 좌표 직접 입력 | 기상청 공식 격자 파일로 전국 조회 |
 | LLM 제공자 | Azure OpenAI 하나 | `LLM_PROVIDER`로 Groq, Gemini, OpenAI 선택 (같은 SDK, `base_url`만 다름) |
-| 검증 | 노트북에서 직접 실행 | pytest 93개 + 실제 LLM 통합 테스트 3개 |
+| 검증 | 노트북에서 직접 실행 | pytest 143개 + 실제 LLM 통합 테스트 3개 |
 
 Azure 날씨 챗봇은 "비 와?"처럼 "날씨"가 없는 질문에는 API를 부르지 않았고, 조회 결과를 프롬프트 문장에 붙여 넣었습니다.
 지금은 "서귀포 성산읍은?"처럼 "날씨"가 없는 후속 질문도 LLM이 앞 대화를 보고 tool을 호출합니다 (5-3 참고).
@@ -106,10 +106,10 @@ graph TD;
 | 영역 | 기여 형태 | 담당 내용 |
 |---|---|---|
 | Agent 흐름 | **개인 핵심 담당** | StateGraph 구성, 조건부 엣지, `call_id` 짝 맞추기, 최근 6개 메시지 제한, checkpointer |
-| LLM 호출 계층 | **개인 핵심 담당** | Responses API 호출, 제공자 프리셋(Groq, Gemini, OpenAI), Gemini용 Chat Completions 어댑터, SDK 형식을 그대로 따르는 mock 모드, timeout 30초와 재시도 3회 |
+| LLM 호출 계층 | **개인 핵심 담당** | Responses API 호출, 제공자 프리셋(Groq, Gemini, OpenAI), Gemini용 Chat Completions 어댑터, SDK 형식을 그대로 따르는 mock 모드, timeout 15초와 일시적 오류 1회 재시도 |
 | 기상청 Tool | **개인 핵심 담당** | tool 스키마, 기준시각 계산, 결과 상태 4종, 인증키가 오류 메시지에 노출되지 않게 처리 |
 | 지역 조회 | **개인 핵심 담당** | 기상청 격자 파일 3,839개 지역을 CSV로 변환, 줄임말·시+구 결합형·중복 지역 처리 |
-| 테스트 | **개인 핵심 담당** | pytest 93개(mock 설정 강제, 네트워크 차단), 실제 LLM 통합 테스트 3개(`pytest -m real`) |
+| 테스트 | **개인 핵심 담당** | pytest 143개(mock 설정 강제, 네트워크 차단), 실제 LLM 통합 테스트 3개(`pytest -m real`) |
 
 <br>
 
@@ -276,7 +276,8 @@ def get_weather(location: str) -> dict:
 
 ### 6-4. 한계
 - 현재 날씨(초단기실황)만 조회하며, "내일 비 와?" 같은 예보 질문에는 답하지 않습니다.
-- 기상청 요청이 실패하면 재시도하지 않습니다. (LLM 요청에는 timeout 30초와 재시도 3회를 두었습니다.)
+- 기상청 요청은 일시적 오류(timeout, 연결 실패, 408/429/5xx, resultCode 02/04/05)만 최대 2회 재시도합니다. 일일 한도 초과(resultCode 22)는 재시도하지 않고 오류로 안내합니다.
+- 재시도 중 안내는 CLI에만 연결했습니다. Streamlit 화면의 안내는 아직 없습니다.
 - 행정구역이 바뀌면 격자 파일을 직접 다시 받아 변환 스크립트를 실행해야 합니다.
 
 <br>
@@ -315,6 +316,8 @@ Azure-OpenAI-kma-Weather-bot/
 │  ├─ __init__.py           # tool 스키마 목록, 이름 → 함수 레지스트리
 │  ├─ weather_tool.py       # get_weather tool, 기상청 초단기실황 호출
 │  └─ location_resolver.py  # 지역명 → 격자 좌표
+├─ common/
+│  └─ retry.py              # 공통 재시도: 지수형 대기, Retry-After 우선, 최대 대기 5초
 ├─ config/
 │  └─ settings.py           # 환경변수 로드와 검증, 로그 설정
 ├─ data/
@@ -323,7 +326,8 @@ Azure-OpenAI-kma-Weather-bot/
 ├─ scripts/
 │  └─ build_grid_csv.py     # 격자 xlsx → csv 변환
 ├─ tests/
-│  ├─ conftest.py           # 공통 안전장치: mock 설정 강제, 네트워크 차단
+│  ├─ conftest.py           # 공통 안전장치: mock 설정 강제, 네트워크 차단, 재시도 대기 생략
+│  ├─ test_retry.py         # 공통 재시도 규칙
 │  ├─ test_location_resolver.py / test_weather_tool.py   # Tool 계층
 │  ├─ test_openai_service.py / test_chat_completions_adapter.py / test_settings.py  # SDK 계층과 설정
 │  ├─ test_graph.py         # LangGraph 계층 (mock LLM)
@@ -348,7 +352,7 @@ python main.py                   # 기본: LLM_MODE=mock
 DEBUG=1 python main.py           # 노드·엣지·tool 흐름 로그와 함께 실행
 python graph.py                  # 그래프 구조(mermaid) 출력
 
-pytest                           # 기본 93개 (mock, 네트워크 차단)
+pytest                           # 기본 143개 (mock, 네트워크 차단)
 ```
 
 실제 LLM으로 실행하려면 `.env`에 제공자와 그 키를 넣습니다. 예: `LLM_PROVIDER=groq`, `GROQ_API_KEY=<발급받은 키>`
@@ -378,7 +382,7 @@ LLM_MODE=real pytest -m real -s           # 실제 LLM 통합 테스트 (LLM 호
 - **LLM 호출, 실행 흐름, 외부 API 호출을 OpenAI SDK, LangGraph, Tool 계층으로 분리**
 - **실제 LLM(Groq)으로 tool 요청 → 실행 → 결과 반환 → 최종 답변 왕복 확인, 답변 수치가 tool 결과와 일치**
 - **지원 지역 9개 도시 → 기상청 공식 격자 기준 전국 3,839개 지역**
-- pytest 93개 통과, 실제 LLM 통합 테스트 3개 통과 (날씨 질문, 되묻기, 일반 대화)
+- pytest 143개 통과, 실제 LLM 통합 테스트 3개 통과 (날씨 질문, 되묻기, 일반 대화)
 - 6개 메시지 제한이 실제 API에서도 짝 깨짐 없이 동작, 잘린 정보는 모델이 tool을 다시 호출해 보완
 - 오류 3가지 경우에서 봇 답변과 로그의 인증키 노출 0건
 
@@ -392,7 +396,7 @@ LLM_MODE=real pytest -m real -s           # 실제 LLM 통합 테스트 (LLM 호
 * **OpenAI 전환**: 유료 키로 `LLM_PROVIDER=openai` 통합 테스트를 다시 실행하고, reasoning 모델을 `store=False`로 쓸 때 필요한 설정 점검
 * **Streamlit UI**: 웹 화면에서 세션별 `thread_id`로 대화하고, 대화 기록을 메모리 대신 저장소에 보관
 * **단기예보 tool**: "내일 비 와?" 같은 예보 질문에 답하는 tool 추가
-* **재시도 정책**: 기상청 요청 재시도를 추가하고, LLM 재시도 중 사용자에게 보여줄 안내를 정리
+* **재시도 안내 UI**: CLI에 연결한 재시도 안내(`set_retry_notifier`)를 Streamlit 화면에도 연결
 
 **최종적으로는 tool을 추가하는 것만으로 기능이 늘어나는 날씨 Agent로 확장하는 것이 목표입니다.**
 
