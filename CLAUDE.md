@@ -101,6 +101,7 @@
 - **상태는 직접 관리한다 (`store=False`).** `previous_response_id`는 쓰지 않는다.
   - 대화 내역(input 항목 리스트)은 LangGraph State가 가진다. 매번 전체 리스트를 `input`으로 보낸다.
   - 응답을 받으면 `response.output` 항목을 **전부** State에 추가한다. reasoning 모델의 reasoning 항목도 함께 돌려보내야 하기 때문이다.
+  - **LLM에는 최근 6개 메시지만 보낸다** (`graph.py`의 `MESSAGES_LIMIT`, 기존 코드의 `messages_limit = 6`). user/assistant 텍스트 메시지만 세고, 항상 user 메시지(턴 시작) 앞에서 잘라 `function_call`과 `function_call_output`의 짝이 깨지지 않게 한다. State는 지우지 않는다. `operator.add` reducer는 이어 붙이기만 하기 때문이다.
 - mock 응답은 실제 SDK 응답과 **같은 형식**으로 만든다. `Response.model_validate()`로 검증해서, real로 바꿀 때 그래프와 tool 코드를 고치지 않아도 되게 한다.
 - mock/real 분기는 **`services/openai_service.py` 안에만** 둔다. `graph.py`와 tool은 지금이 어느 모드인지 몰라야 한다.
 - 기상청 API는 개발 중에도 **실제로 호출**한다. 단, pytest에서는 mock을 쓴다.

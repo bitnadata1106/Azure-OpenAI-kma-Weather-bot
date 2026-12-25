@@ -33,6 +33,9 @@ SYSTEM_PROMPT = (
     "tool 결과의 status가 ambiguous면 후보 지역을 보여주고 어느 곳인지 되물어."
 )
 
+# LLM에 보낼 최근 메시지 수 (user + assistant 텍스트 메시지만 센다). 기존 코드의 messages_limit = 6과 같다.
+MESSAGES_LIMIT = 6
+
 # 질문 하나에 llm↔tools를 최대 몇 번 오갈지 정한다 (무한 루프 방지).
 # 노드 실행 한 번이 1 step이다. 예: llm→tools→llm = 3 step. 넘으면 GraphRecursionError가 난다.
 RECURSION_LIMIT = 10
@@ -45,8 +48,9 @@ def llm_node(state: AgentState) -> dict:
     """
     지금까지의 대화 전체와 tool 목록을 LLM에 보내고, 응답 항목을 State에 추가한다.
     """
-    logger.debug("[NODE] llm (items=%d)", len(state["items"]))
-    response = create_response(state["items"], tools=TOOL_SCHEMAS, instructions=SYSTEM_PROMPT)
+    recent = trim_to_recent_messages(state["items"])
+    logger.debug("[NODE] llm (state items=%d, 보낼 items=%d)", len(state["items"]), len(recent))
+    response = create_response(recent, tools=TOOL_SCHEMAS, instructions=SYSTEM_PROMPT)
     # 응답 output을 '전부' 추가한다 (텍스트, function_call, reasoning 항목 모두)
     return {"items": to_input_items(response)}
 
@@ -84,6 +88,40 @@ def run_tool(name: str, arguments_json: str) -> dict:
     except Exception as e:  # tool 안의 예상 못 한 버그가 그래프 전체를 멈추지 않게 한다
         logger.exception("tool %s 실행 중 오류", name)
         return {"status": "error", "message": f"{type(e).__name__}: {e}"}
+
+
+def trim_to_recent_messages(items: list[dict], limit: int = MESSAGES_LIMIT) -> list[dict]:
+    """
+    LLM에 보낼 최근 대화만 남긴다. State 자체는 바꾸지 않는다.
+
+    - user/assistant 텍스트 메시지만 센다 (function_call, function_call_output, reasoning은 그 턴에 딸린 항목).
+    - 항상 user 메시지(턴 시작) 앞에서 자른다.
+      중간에서 자르면 function_call_output만 남고 짝인 function_call이 잘려서, 실제 API가 에러를 낸다.
+    - 그래서 남는 메시지 수는 limit '이하'다 (턴 단위로 자르기 때문).
+
+    기존 코드: messages = [messages[0]] + messages[-messages_limit:]  (system 프롬프트는 instructions로 따로 보낸다)
+    """
+    count = 0
+    start = None  # 남길 구간의 시작 (항상 user 메시지 위치)
+    for idx in range(len(items) - 1, -1, -1):
+        if _is_text_message(items[idx]):
+            count += 1
+            if count > limit:
+                break
+        if items[idx].get("role") == "user":
+            start = idx
+    else:
+        return items  # 전체가 limit 이하라서 자를 필요 없음
+
+    # 현재 턴 하나만으로 limit을 넘는 극단적인 경우에도 현재 턴은 통째로 보낸다
+    if start is None:
+        start = max(i for i, item in enumerate(items) if item.get("role") == "user")
+    return items[start:]
+
+
+def _is_text_message(item: dict) -> bool:
+    # user 항목은 {"role": "user", ...}, assistant 답변은 {"type": "message", "role": "assistant", ...}
+    return item.get("role") in ("user", "assistant") and item.get("type", "message") == "message"
 
 
 # ==========================
