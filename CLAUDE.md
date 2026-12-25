@@ -57,10 +57,10 @@
 ### 기존 파일 이관 계획
 | 기존 | 이관 후 |
 |---|---|
-| `generate_chat_response.py` | `services/openai_service.py`(호출 부분) + `graph.py`(흐름). 전역 `messages`는 `state.py`의 State로 바꾼다 |
+| `generate_chat_response.py` | **대체됨**: `services/openai_service.py`(호출 부분) + `graph.py`(흐름)으로 나눴다. 전역 `messages`는 `state.py`의 State와 checkpointer(`InMemorySaver`, thread_id별)로 바꿨다. 기존 파일은 `notebooks/`로 옮겼다 (git 추적 제외, 로컬 보관) |
 | `weather_api.py` | **완료**: `git mv`로 `tools/weather_tool.py`로 옮겼다 |
-| `weather_location.py`, 중복된 `LOCATION_COORDS` | **대체됨**: 9개 도시 딕셔너리 대신 기상청 공식 격자 파일로 전국 지역을 조회한다 (`tools/location_resolver.py`). 기존 파일 삭제는 사용자 확인 후에 한다 |
-| `main.py` | 그래프를 실행하는 CLI로 다시 작성 |
+| `weather_location.py`, 중복된 `LOCATION_COORDS` | **대체됨**: 9개 도시 딕셔너리 대신 기상청 공식 격자 파일로 전국 지역을 조회한다 (`tools/location_resolver.py`). 기존 파일은 `notebooks/`로 옮겼다 (git 추적 제외, 로컬 보관) |
+| `main.py` | **완료**: 그래프를 실행하는 CLI로 다시 작성했다 |
 | `streamlit_app.py` | `app.py` (마지막 단계). 지금은 없는 모듈(`audio_stt`, `chatbot`, `audio_tts`)을 import하고 있어 동작하지 않는다 |
 | `audio.py`, `notebooks/`, `*.wav`, `*.mp3` | **결정됨**: `.gitignore`로 git 추적에서만 뺐다. 로컬 파일은 그대로 보관한다 |
 | `assistant_runner.py` | 빈 파일. 삭제 후보 (삭제 전에 사용자에게 확인) |

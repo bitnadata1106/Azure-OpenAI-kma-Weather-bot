@@ -62,3 +62,16 @@ def load_settings() -> Settings:
 
 # 다른 모듈은 `from config.settings import settings`로 가져다 쓴다.
 settings = load_settings()
+
+
+def setup_logging() -> None:
+    """진입점(main.py, app.py)에서 한 번 호출한다. DEBUG=1이면 노드/엣지/tool 흐름 로그를 출력한다."""
+    import logging
+
+    logging.basicConfig(
+        level=logging.DEBUG if settings.debug else logging.WARNING,
+        format="%(levelname)s %(name)s | %(message)s",
+    )
+    # 라이브러리 내부 로그(HTTP 요청 등)는 우리 흐름을 따라가는 데 방해되므로 줄인다
+    for noisy in ("httpx", "httpcore", "openai", "urllib3"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
