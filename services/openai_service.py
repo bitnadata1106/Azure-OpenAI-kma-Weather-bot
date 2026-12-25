@@ -26,6 +26,11 @@ logger = logging.getLogger(__name__)
 # 날씨 안내는 사실 전달이 중요하므로 창의성(temperature)을 낮게 둔다.
 DEFAULT_TEMPERATURE = 0.3
 
+# SDK 기본값(timeout 600초, 재시도 2회)이면 제공자가 느리거나 한도에 걸렸을 때 사용자가 몇 분씩 기다린다.
+# 요청 한 번은 최대 30초, 실패(연결 오류, 408/409/429/5xx)하면 SDK가 간격을 늘려 가며 최대 3번 더 시도한다.
+REQUEST_TIMEOUT_SECONDS = 30
+MAX_RETRIES = 3
+
 
 # ==========================
 # 제공자 프리셋: 같은 OpenAI SDK를 쓰고 base_url만 바꾼다
@@ -104,7 +109,8 @@ def _client_config() -> tuple[str | None, str | None]:
 @lru_cache(maxsize=1)  # 클라이언트는 한 번만 만들어 재사용한다 (기존 코드는 호출할 때마다 새로 만들었다)
 def _get_client() -> OpenAI:
     api_key, base_url = _client_config()
-    return OpenAI(api_key=api_key, base_url=base_url)
+    return OpenAI(api_key=api_key, base_url=base_url,
+                  timeout=REQUEST_TIMEOUT_SECONDS, max_retries=MAX_RETRIES)
 
 
 def _real_response(
@@ -129,8 +135,10 @@ def _real_response(
         kwargs["tools"] = tools
     if instructions:
         kwargs["instructions"] = instructions
-    # TODO(남은 단계 4): reasoning 모델 + store=False 조합이면
-    #   include=["reasoning.encrypted_content"]가 필요할 수 있다. 실제 호출하면서 확인한다.
+    # 확인함(2026-12-26, Groq gpt-oss-20b): reasoning 항목을 to_input_items()로 그대로 돌려보내도
+    #   store 없이 정상 동작한다. Groq는 include를 지원하지 않으므로 보내지 않는다.
+    # TODO(남은 단계 8, OpenAI): OpenAI reasoning 모델 + store=False 조합이면
+    #   include=["reasoning.encrypted_content"]가 필요할 수 있다. OpenAI로 전환할 때 확인한다.
     return _get_client().responses.create(**kwargs)
 
 

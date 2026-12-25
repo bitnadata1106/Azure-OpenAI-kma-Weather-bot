@@ -4,6 +4,8 @@ pytest 공통 설정.
 안전장치 두 가지 (모든 테스트에 자동 적용):
 1. 설정을 테스트용 mock 설정으로 바꾼다. .env에 LLM_MODE=real이나 실제 키가 있어도 테스트는 쓰지 않는다.
 2. requests.get을 막는다. 테스트가 fake_kma로 가짜 응답을 넣었을 때만 응답이 돌아온다.
+
+단, @pytest.mark.real 테스트(tests/test_real_llm.py)는 실제 LLM과 기상청을 부르는 것이 목적이라 둘 다 끈다.
 """
 
 import json
@@ -31,8 +33,14 @@ TEST_SETTINGS = Settings(
 MODULES_USING_SETTINGS = (openai_service, weather_tool)
 
 
+def _is_real_test(request) -> bool:
+    return request.node.get_closest_marker("real") is not None
+
+
 @pytest.fixture(autouse=True)
-def test_settings(monkeypatch):
+def test_settings(request, monkeypatch):
+    if _is_real_test(request):
+        return None  # 실제 .env 설정을 그대로 쓴다
     for module in MODULES_USING_SETTINGS:
         monkeypatch.setattr(module, "settings", TEST_SETTINGS)
     return TEST_SETTINGS
@@ -52,7 +60,10 @@ def use_settings(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def block_network(monkeypatch):
+def block_network(request, monkeypatch):
+    if _is_real_test(request):
+        return  # 실제 네트워크 호출을 허용한다
+
     def _blocked(*args, **kwargs):
         raise AssertionError("테스트에서 실제 네트워크 호출이 일어났습니다. fake_kma fixture를 쓰세요.")
 

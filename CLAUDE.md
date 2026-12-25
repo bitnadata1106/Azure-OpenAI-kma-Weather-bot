@@ -83,6 +83,7 @@
 4. **Tool Calling 왕복 검증**: service 단독으로 function_call → 실행 → function_call_output → 최종 답변
 5. **LangGraph 통합 테스트**: 실제 LLM으로 그래프 전체 실행 (`pytest -m real`)
 6. **오류 분석과 README 업데이트**
+   - **Streamlit 전에 먼저**: 재시도 정책 세부 사항(재시도 횟수, timeout, 사용자 안내 문구)을 사용자와 논의한다. 사용자 요청(2026-12-26)이므로 이 단계에 오면 먼저 알린다.
 7. **Streamlit UI** (`app.py`)
 8. (선택) **OpenAI로 전환**: 유료 키가 있을 때만
 
@@ -117,7 +118,10 @@
   - openai: Responses API, `store=False`를 보낸다.
   - groq: Responses API를 그대로 쓴다. `store`, `include`, `previous_response_id`는 미지원이라 보내지 않는다.
   - gemini: OpenAI 호환 엔드포인트가 Chat Completions만 지원한다. `services/chat_completions_adapter.py`(순수 변환 함수)가 보낼 때 Chat 형식으로, 받을 때 Responses 형식으로 바꾸고, `_build_response()`로 검증한다. 그래프는 Gemini 응답도 똑같은 `Response`로 받는다.
-  - 기본 모델 이름은 잠정값이다. 남은 단계 3에서 `models.list()`로 확인하고 확정한다.
+  - 기본 모델: 2026-12-26에 `models.list()`로 `openai/gpt-oss-20b`(Groq), `gemini-flash-latest`(Gemini)가 실제로 있는 것을 확인했다.
+  - Groq 특성 (남은 단계 3 확인): gpt-oss는 추론 모델이라 응답 output에 `reasoning` 항목이 함께 온다. `temperature`는 허용한다.
+  - **Gemini는 보류 중**이다 (2026-12-26). 모델 목록 조회는 되지만 단순 생성 요청이 120초 넘게 응답하지 않았다. 원인(한도, 모델, 형식)을 조사하기 전까지 남은 단계 4~5는 Groq로만 진행한다.
+  - 클라이언트 설정: timeout 30초, 재시도 3회 (`REQUEST_TIMEOUT_SECONDS`, `MAX_RETRIES`). SDK 기본값은 600초, 2회다.
   - 무료 한도가 작아서(Groq gpt-oss 10 RPM / 100 RPD) 실제 호출은 최소한으로 하고, 호출 횟수를 기록한다.
   - pytest에서 실제 LLM을 부르는 테스트는 `@pytest.mark.real`로 표시한다. 기본 실행에서는 제외한다.
 

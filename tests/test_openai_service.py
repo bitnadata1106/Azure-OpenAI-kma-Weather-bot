@@ -229,3 +229,15 @@ def test_gemini_text_answer(gemini_client):
     gemini_client(chat_completion(content="서울은 맑아요."))
     response = svc.create_response([_user("서울 날씨")], tools=TOOL_SCHEMAS)
     assert response.output_text == "서울은 맑아요."
+
+
+def test_client_has_timeout_and_retries(monkeypatch, use_settings):
+    use_settings(llm_mode="real", llm_provider="groq", groq_api_key="gsk-test")
+    svc._get_client.cache_clear()  # lru_cache로 만들어 둔 client가 있으면 지운다
+    try:
+        client = svc._get_client()
+        assert client.timeout == 30
+        assert client.max_retries == 3
+        assert str(client.base_url).startswith("https://api.groq.com/openai/v1")
+    finally:
+        svc._get_client.cache_clear()  # 다른 테스트에 테스트용 client가 남지 않게 한다
