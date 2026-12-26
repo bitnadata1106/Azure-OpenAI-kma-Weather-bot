@@ -9,7 +9,7 @@ from openai.types.chat import ChatCompletion
 
 import graph
 import services.openai_service as svc
-from services.chat_completions_adapter import to_chat_messages, to_chat_tools, to_output_items
+from services.chat_completions_adapter import to_chat_messages, to_chat_tools, to_output_items, to_usage
 from tools import TOOL_SCHEMAS
 
 
@@ -30,12 +30,15 @@ def output(call_id, result="{}"):
     return {"type": "function_call_output", "call_id": call_id, "output": result}
 
 
-def completion(content=None, tool_calls=None):
-    return ChatCompletion.model_validate({
+def completion(content=None, tool_calls=None, usage=None):
+    data = {
         "id": "chatcmpl-1", "object": "chat.completion", "created": 0, "model": "gemini-test",
         "choices": [{"index": 0, "finish_reason": "stop",
                      "message": {"role": "assistant", "content": content, "tool_calls": tool_calls}}],
-    })
+    }
+    if usage:
+        data["usage"] = usage
+    return ChatCompletion.model_validate(data)
 
 
 # ---- 보낼 때: Responses → Chat ----
@@ -146,3 +149,38 @@ def test_graph_runs_on_gemini_path(monkeypatch, use_settings, fake_kma):
     tool_msg = next(m for m in second if m["role"] == "tool")
     assert tool_msg["tool_call_id"] == "call_g"
     assert json.loads(tool_msg["content"])["location"] == "전북특별자치도 전주시"
+
+
+# ---- 토큰 사용량: Chat(prompt/completion) → Responses(input/output) ----
+def test_usage_conversion_with_details():
+    usage = to_usage(completion(content="hi", usage={
+        "prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42,
+        "prompt_tokens_details": {"cached_tokens": 2},
+        "completion_tokens_details": {"reasoning_tokens": 25},  # Gemini 생각 토큰
+    }))
+    assert usage == {
+        "input_tokens": 12, "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 0},
+        "output_tokens": 30, "output_tokens_details": {"reasoning_tokens": 25},
+        "total_tokens": 42,
+    }
+
+
+def test_usage_conversion_without_details_fills_zero():
+    usage = to_usage(completion(content="hi", usage={"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}))
+    assert usage["input_tokens_details"] == {"cached_tokens": 0, "cache_write_tokens": 0}
+    assert usage["output_tokens_details"] == {"reasoning_tokens": 0}
+
+
+def test_usage_missing_is_none():
+    assert to_usage(completion(content="hi")) is None
+
+
+def test_gemini_response_carries_usage(monkeypatch, use_settings):
+    """service를 거친 최종 Response에도 usage가 들어간다 (전에는 항상 None이었다)."""
+    use_settings(llm_mode="real", llm_provider="gemini", gemini_api_key="gm-test")
+    reply = completion(content="맑아요", usage={"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14})
+    monkeypatch.setattr(svc, "_get_client", lambda: ScriptedChatClient([reply]))
+    response = svc.create_response([user("서울 날씨")])
+    assert response.usage.input_tokens == 10
+    assert response.usage.output_tokens == 4
+    assert response.usage.total_tokens == 14

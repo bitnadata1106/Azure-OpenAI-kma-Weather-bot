@@ -47,7 +47,7 @@ bot:  전주(전북특별자치도 전주시)의 현재 날씨는 다음과 같�
 | 대화 기억 | 전역 변수 `messages` | State와 `thread_id`별 checkpointer |
 | 지원 지역 | 9개 도시 좌표 직접 입력 | 기상청 공식 격자 파일로 전국 조회 |
 | LLM 제공자 | Azure OpenAI 하나 | `LLM_PROVIDER`로 Groq, Gemini, OpenAI 선택 (같은 SDK, `base_url`만 다름) |
-| 검증 | 노트북에서 직접 실행 | pytest 143개 + 실제 LLM 통합 테스트 3개 |
+| 검증 | 노트북에서 직접 실행 | pytest 147개 + 실제 LLM 통합 테스트 3개 |
 
 Azure 날씨 챗봇은 "비 와?"처럼 "날씨"가 없는 질문에는 API를 부르지 않았고, 조회 결과를 프롬프트 문장에 붙여 넣었습니다.
 지금은 "서귀포 성산읍은?"처럼 "날씨"가 없는 후속 질문도 LLM이 앞 대화를 보고 tool을 호출합니다 (5-3 참고).
@@ -91,7 +91,7 @@ graph TD;
 |---|---|---|
 | mock | SDK 응답 형식(`Response`)을 그대로 따르는 가짜 응답 | 개발과 pytest에 사용 |
 | Groq (`openai/gpt-oss-20b`) | Responses API. `store`를 지원하지 않아 보내지 않음 | **실제 검증 완료** |
-| Gemini (`gemini-flash-latest`) | Chat Completions만 지원 → 어댑터가 Responses 형식으로 변환 | 어댑터로 실제 단순 호출 1회 성공(응답까지 약 950초), tool 왕복은 보류 |
+| Gemini (`gemini-flash-latest`) | Chat Completions만 지원 → 어댑터가 Responses 형식으로 변환 | 어댑터로 실제 단순 호출 1회 성공(응답까지 약 950초). 원인은 서버 과부하(HTTP 503 high demand)로 확인, tool 왕복은 보류 |
 | OpenAI | Responses API, `store=False` | 유료 키가 필요해 아직 검증하지 않음 |
 
 어느 제공자를 쓰든 그래프는 같은 `Response` 객체를 받습니다. 그래서 제공자를 바꿔도 `graph.py`와 `tools/`는 고치지 않습니다.
@@ -109,7 +109,7 @@ graph TD;
 | LLM 호출 계층 | **개인 핵심 담당** | Responses API 호출, 제공자 프리셋(Groq, Gemini, OpenAI), Gemini용 Chat Completions 어댑터, SDK 형식을 그대로 따르는 mock 모드, timeout 15초와 일시적 오류 1회 재시도 |
 | 기상청 Tool | **개인 핵심 담당** | tool 스키마, 기준시각 계산, 결과 상태 4종, 인증키가 오류 메시지에 노출되지 않게 처리 |
 | 지역 조회 | **개인 핵심 담당** | 기상청 격자 파일 3,839개 지역을 CSV로 변환, 줄임말·시+구 결합형·중복 지역 처리 |
-| 테스트 | **개인 핵심 담당** | pytest 143개(mock 설정 강제, 네트워크 차단), 실제 LLM 통합 테스트 3개(`pytest -m real`) |
+| 테스트 | **개인 핵심 담당** | pytest 147개(mock 설정 강제, 네트워크 차단), 실제 LLM 통합 테스트 3개(`pytest -m real`) |
 
 <br>
 
@@ -189,7 +189,7 @@ bot:  전주(전북특별자치도 전주시)의 현재 기온은 -4.3 °C입니
 ```
 
 ### 5-4. 한계
-- 실제 LLM 검증은 Groq 한 곳에서만 했습니다. Gemini는 어댑터를 거친 단순 생성 요청 1회가 성공했지만 응답까지 약 950초가 걸려 tool 왕복 검증을 보류했고, OpenAI는 유료 키가 없어 검증하지 않았습니다.
+- 실제 LLM 검증은 Groq 한 곳에서만 했습니다. Gemini는 어댑터를 거친 단순 생성 요청 1회가 성공했지만 응답까지 약 950초가 걸렸습니다. 재시도 없이 다시 호출해 원인이 무료 등급 서버 과부하(HTTP 503 "high demand")임을 확인했고, tool 왕복 검증은 보류했습니다. 또한 OpenAI는 유료 키가 없어 검증하지 않았습니다.
 - 대화 기록이 메모리(`InMemorySaver`)에만 있어 프로그램을 끄면 사라집니다.
 - 실제 LLM 통합 테스트는 무료 한도(분당 10회) 때문에 기본 pytest에서 빼고, 필요할 때 직접 실행합니다.
 
@@ -352,7 +352,7 @@ python main.py                   # 기본: LLM_MODE=mock
 DEBUG=1 python main.py           # 노드·엣지·tool 흐름 로그와 함께 실행
 python graph.py                  # 그래프 구조(mermaid) 출력
 
-pytest                           # 기본 143개 (mock, 네트워크 차단)
+pytest                           # 기본 147개 (mock, 네트워크 차단)
 ```
 
 실제 LLM으로 실행하려면 `.env`에 제공자와 그 키를 넣습니다. 예: `LLM_PROVIDER=groq`, `GROQ_API_KEY=<발급받은 키>`
@@ -365,7 +365,7 @@ LLM_MODE=real pytest -m real -s           # 실제 LLM 통합 테스트 (LLM 호
 | 변수 | 용도 |
 |---|---|
 | `LLM_MODE` | `mock`(기본값, 개발용 가짜 응답) 또는 `real`(실제 API) |
-| `LLM_PROVIDER` | `real`일 때 필수: `openai`, `groq`, `gemini` 중 하나 |
+| `LLM_PROVIDER` | `real`일 때 필수: `openai`, `groq`, `gemini` 중 하나 (권장: `groq`. Gemini는 서버 과부하로 응답이 매우 느림) |
 | `LLM_MODEL` | 선택: 비워 두면 제공자 기본 모델 |
 | `OPENAI_API_KEY` / `GROQ_API_KEY` / `GEMINI_API_KEY` | 고른 제공자의 API 키 |
 | `OPENAI_BASE_URL` | 선택: 제공자 기본 주소 대신 다른 OpenAI 호환 주소를 쓸 때만 지정 |
@@ -382,7 +382,7 @@ LLM_MODE=real pytest -m real -s           # 실제 LLM 통합 테스트 (LLM 호
 - **LLM 호출, 실행 흐름, 외부 API 호출을 OpenAI SDK, LangGraph, Tool 계층으로 분리**
 - **실제 LLM(Groq)으로 tool 요청 → 실행 → 결과 반환 → 최종 답변 왕복 확인, 답변 수치가 tool 결과와 일치**
 - **지원 지역 9개 도시 → 기상청 공식 격자 기준 전국 3,839개 지역**
-- pytest 143개 통과, 실제 LLM 통합 테스트 3개 통과 (날씨 질문, 되묻기, 일반 대화)
+- pytest 147개 통과, 실제 LLM 통합 테스트 3개 통과 (날씨 질문, 되묻기, 일반 대화)
 - 6개 메시지 제한이 실제 API에서도 짝 깨짐 없이 동작, 잘린 정보는 모델이 tool을 다시 호출해 보완
 - 오류 3가지 경우에서 봇 답변과 로그의 인증키 노출 0건
 
@@ -392,7 +392,7 @@ LLM_MODE=real pytest -m real -s           # 실제 LLM 통합 테스트 (LLM 호
 
 현재 구현은 실제 LLM(Groq)과 실제 기상청 API로 동작하는 CLI MVP 수준으로, 실제 운영 환경으로 확장하려면 다음 작업이 필요합니다.
 
-* **Gemini 연결**: 단순 생성 요청이 약 950초 걸린 원인(한도, 재시도, 모델)을 확인하고, 어댑터로 tool 왕복을 검증
+* **Gemini 연결**: 과부하가 덜한 고정 모델(flash-lite 계열)이나 한가한 시간대에 다시 시도하고, 어댑터로 tool 왕복을 검증
 * **OpenAI 전환**: 유료 키로 `LLM_PROVIDER=openai` 통합 테스트를 다시 실행하고, reasoning 모델을 `store=False`로 쓸 때 필요한 설정 점검
 * **Streamlit UI**: 웹 화면에서 세션별 `thread_id`로 대화하고, 대화 기록을 메모리 대신 저장소에 보관
 * **단기예보 tool**: "내일 비 와?" 같은 예보 질문에 답하는 tool 추가

@@ -14,6 +14,7 @@ Responses API 형식 ↔ Chat Completions 형식 변환 (Gemini용 어댑터).
     {"type": "message", role=assistant}   →  {"role": "assistant", "content": "..."}
     {"type": "function_call", call_id}    →  {"role": "assistant", "tool_calls": [{"id": call_id, ...}]}
     {"type": "function_call_output"}      →  {"role": "tool", "tool_call_id": call_id, "content": ...}
+    usage.input_tokens / output_tokens    ←  usage.prompt_tokens / completion_tokens
 """
 
 import uuid
@@ -113,6 +114,28 @@ def to_output_items(completion: ChatCompletion) -> list[dict]:
         })
 
     return items
+
+
+def to_usage(completion: ChatCompletion) -> dict | None:
+    """
+    Chat의 토큰 사용량(prompt/completion)을 Responses 형식(input/output)으로 바꾼다.
+    없으면 None (Responses의 usage도 선택 항목이다). 세부 항목이 없으면 0으로 채운다.
+    """
+    usage = completion.usage
+    if usage is None:
+        return None
+    prompt_details = usage.prompt_tokens_details
+    completion_details = usage.completion_tokens_details
+    return {
+        "input_tokens": usage.prompt_tokens,
+        # cache_write_tokens는 SDK Response 형식의 필수 항목이지만 Chat 응답에는 없어서 0으로 둔다
+        "input_tokens_details": {"cached_tokens": (prompt_details and prompt_details.cached_tokens) or 0,
+                                 "cache_write_tokens": 0},
+        "output_tokens": usage.completion_tokens,
+        # Gemini의 생각(thinking) 토큰은 reasoning_tokens로 온다
+        "output_tokens_details": {"reasoning_tokens": (completion_details and completion_details.reasoning_tokens) or 0},
+        "total_tokens": usage.total_tokens,
+    }
 
 
 # ==========================

@@ -253,7 +253,8 @@ def _chat_completions_response(
         kwargs["tools"] = chat_tools
     completion = _get_client().chat.completions.create(**kwargs)
     # 받은 응답을 Responses 형식으로 바꾸고, mock과 같은 방법(model_validate)으로 검증한다
-    return _build_response(chat_adapter.to_output_items(completion), tools, model=completion.model)
+    return _build_response(chat_adapter.to_output_items(completion), tools, model=completion.model,
+                           usage=chat_adapter.to_usage(completion))
 
 
 # ==========================
@@ -391,13 +392,14 @@ def _function_call_item(name: str, arguments: dict) -> dict:
     }
 
 
-def _build_response(output_items: list[dict], tools: list[dict] | None, model: str = "mock") -> Response:
+def _build_response(output_items: list[dict], tools: list[dict] | None, model: str = "mock",
+                    usage: dict | None = None) -> Response:
     """Responses API 응답 형식에 맞는 dict를 만들고, SDK 모델로 검증해서 반환한다.
 
     model_validate()가 실패하면 실제 응답과 형식이 다르다는 뜻이다.
     그래서 mock과 Gemini 변환 결과가 실제 Responses 응답과 '모양이 같다'는 것을 SDK가 대신 보장해 준다.
     """
-    return Response.model_validate({
+    data = {
         "id": _new_id("resp"),
         "object": "response",
         "created_at": int(time.time()),
@@ -407,4 +409,7 @@ def _build_response(output_items: list[dict], tools: list[dict] | None, model: s
         "tools": tools or [],
         "tool_choice": "auto",
         "parallel_tool_calls": True,
-    })
+    }
+    if usage:  # Gemini 변환 결과에만 있다. mock은 토큰을 쓰지 않으므로 넣지 않는다
+        data["usage"] = usage
+    return Response.model_validate(data)

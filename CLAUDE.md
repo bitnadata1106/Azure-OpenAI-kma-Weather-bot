@@ -116,13 +116,18 @@
 - mock의 '날씨' 키워드 규칙은 가짜 LLM의 판단을 흉내 내는 용도다. `openai_service.py`의 mock 안에만 둔다.
 - 실제 LLM 호출은 남은 단계 3부터 한다. 그 전에는 `LLM_MODE=real`로 실행하지 않는다.
 - **제공자**: `LLM_MODE=real`일 때 `LLM_PROVIDER=openai|groq|gemini`로 고른다. 경로는 `mock → groq / gemini → openai`.
+  - **실제 LLM은 Groq를 쓴다** (2026-12-26 사용자 결정). Gemini는 서버 과부하로 응답이 매우 느려 되도록 쓰지 않는다. 어댑터와 프리셋은 선택지로 남겨 둔다. 실제 호출 검증과 Streamlit 개발도 Groq 기준으로 한다.
   - 제공자별 주소, 기본 모델, API 방식, store 지원 여부는 `services/openai_service.py`의 `PROVIDERS` 표 한 곳에 둔다. 모든 제공자는 같은 `OpenAI` 클라이언트를 쓰고 `base_url`만 다르다.
   - openai: Responses API, `store=False`를 보낸다.
   - groq: Responses API를 그대로 쓴다. `store`, `include`, `previous_response_id`는 미지원이라 보내지 않는다.
   - gemini: OpenAI 호환 엔드포인트가 Chat Completions만 지원한다. `services/chat_completions_adapter.py`(순수 변환 함수)가 보낼 때 Chat 형식으로, 받을 때 Responses 형식으로 바꾸고, `_build_response()`로 검증한다. 그래프는 Gemini 응답도 똑같은 `Response`로 받는다.
   - 기본 모델: 2026-12-26에 `models.list()`로 `openai/gpt-oss-20b`(Groq), `gemini-flash-latest`(Gemini)가 실제로 있는 것을 확인했다.
   - Groq 특성 (남은 단계 3 확인): gpt-oss는 추론 모델이라 응답 output에 `reasoning` 항목이 함께 온다. `temperature`는 허용한다.
-  - **Gemini는 보류 중**이다 (2026-12-26). 모델 목록 조회는 되고, 어댑터를 거친 단순 생성 요청 1회도 성공했다(output `['message']`). 하지만 응답까지 949.9초가 걸렸다(당시 SDK 기본 timeout 600초 → 재시도가 일어난 것으로 보임). 원인(한도, 재시도, 모델)을 조사하기 전까지 남은 단계 4~5는 Groq로만 진행한다.
+  - **Gemini는 보류 중**이다 (2026-12-26). 모델 목록 조회는 되고, 어댑터를 거친 단순 생성 요청 1회도 성공했다(output `['message']`). 하지만 응답까지 949.9초가 걸렸다(당시 SDK 기본 timeout 600초, 재시도 2회 → 1차 시도가 600초에 끊기고 재시도가 성공한 것으로 추정).
+    - **원인: Gemini 서버 과부하** (2026-12-26 진단, 재시도 없이 3회 호출). ① 같은 요청: 60초 timeout ② `reasoning_effort="none"`: 0.4초 만에 HTTP 400 ("Thinking level MINIMAL is not supported") → 네트워크·키는 정상, 생성만 느림 ③ `reasoning_effort="low"`: 43.4초 뒤 HTTP 503 "This model is currently experiencing high demand". 요청 형식 문제는 아니다.
+    - `gemini-flash-latest`는 생각 단계(thinking level)를 쓰는 모델이고 `none`(MINIMAL)은 거부한다.
+    - 지금 설정(15초, 재시도 1회)에서는 같은 상황이면 약 31초 뒤 `LLMError`로 끝난다. 다른 고정 모델(flash-lite 계열) 시험은 아직 안 했다.
+    - `usage: None`이었던 것은 어댑터가 usage를 옮기지 않았기 때문이다 → `to_usage()`로 해결 (`cache_write_tokens`는 SDK 필수 항목이라 0으로 채움).
   - 클라이언트 설정: timeout 15초, SDK 재시도 끔(`max_retries=0`). 재시도는 `common/retry.py`로 직접 한다 (9절). SDK 기본값은 600초, 2회다.
   - 무료 한도가 작아서(Groq gpt-oss 10 RPM / 100 RPD) 실제 호출은 최소한으로 하고, 호출 횟수를 기록한다.
   - pytest에서 실제 LLM을 부르는 테스트는 `@pytest.mark.real`로 표시한다. 기본 실행에서는 제외한다.
