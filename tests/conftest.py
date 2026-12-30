@@ -77,8 +77,9 @@ def retry_sleeps(monkeypatch):
     """재시도 사이 대기 시간을 기록만 한다. 예: 기상청 2회 재시도 → [1.0, 2.0]"""
     sleeps: list[float] = []
     monkeypatch.setattr(retry, "_sleep", sleeps.append)
-    monkeypatch.setattr(retry, "_notifier", None)
-    return sleeps
+    token = retry._notifier.set(None)  # 앞 테스트가 등록한 안내 함수가 남지 않게 한다
+    yield sleeps
+    retry._notifier.reset(token)
 
 
 class FakeResponse:

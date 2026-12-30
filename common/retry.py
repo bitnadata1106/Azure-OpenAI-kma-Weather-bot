@@ -8,6 +8,7 @@ LLM 호출(services/openai_service.py)과 기상청 호출(tools/weather_tool.py
 
 import logging
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import Callable, Mapping, TypeVar
@@ -47,13 +48,14 @@ class RetryEvent:
 
 
 # ---- 사용자 안내 연결점: CLI(main.py)나 Streamlit(app.py)이 등록한다 ----
-_notifier: Callable[[RetryEvent], None] | None = None
+# 전역 변수가 아니라 ContextVar다. Streamlit은 사용자(세션)마다 다른 스레드에서 스크립트를 돌리므로,
+# 전역 변수면 A 사용자의 재시도 안내가 B 사용자 화면에 뜰 수 있다. ContextVar는 실행 흐름(스레드)마다 따로 저장된다.
+_notifier: ContextVar[Callable[[RetryEvent], None] | None] = ContextVar("retry_notifier", default=None)
 
 
 def set_retry_notifier(callback: Callable[[RetryEvent], None] | None) -> None:
     """재시도할 때마다 불릴 함수를 등록한다. 서비스/tool 코드는 화면이 무엇인지 몰라도 된다."""
-    global _notifier
-    _notifier = callback
+    _notifier.set(callback)
 
 
 # 테스트에서 실제로 기다리지 않도록 바꿔 끼울 수 있게 모듈 변수로 둔다
@@ -91,8 +93,8 @@ def call_with_retry(
             attempt += 1
             logger.warning("[RETRY] %s: %s → %.1f초 후 재시도 (%d/%d)",
                            policy.name, decision.reason, delay, attempt, policy.max_retries)
-            if _notifier:
-                _notifier(RetryEvent(policy.name, attempt, policy.max_retries, decision.reason, delay))
+            if notify := _notifier.get():
+                notify(RetryEvent(policy.name, attempt, policy.max_retries, decision.reason, delay))
             _sleep(delay)
 
 

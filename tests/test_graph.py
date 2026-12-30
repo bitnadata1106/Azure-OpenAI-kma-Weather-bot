@@ -155,3 +155,35 @@ def test_recursion_limit_stops_endless_tool_calls(chat, monkeypatch):
     monkeypatch.setattr(graph, "create_response", endless)
     with pytest.raises(GraphRecursionError):
         ask(chat, "서울 날씨", thread_id="t5")
+
+
+# ---- 이번 턴의 tool 호출 기록 (Streamlit 화면의 흐름 표시용) ----
+def test_tool_traces_pair_by_call_id_in_current_turn():
+    items = [
+        user("부산 날씨"), call("c_old", "부산"), output("c_old"), assistant("부산은 맑아요"),  # 지난 턴
+        user("서울 날씨"), call("c1", "서울"), call("c2", "중구"), output("c2"), output("c1"),
+        assistant("서울은 ..."),
+    ]
+    traces = graph.tool_traces(graph.current_turn(items))
+    assert [t.arguments for t in traces] == [{"location": "서울"}, {"location": "중구"}]  # 지난 턴은 빠진다
+    assert all(t.name == "get_weather" for t in traces)
+    assert all(t.result is not None for t in traces)  # 결과 순서가 달라도 call_id로 짝을 찾는다
+
+
+def test_tool_traces_keep_raw_text_and_missing_result():
+    items = [user("x"), {"type": "function_call", "call_id": "c1", "name": "get_weather", "arguments": "{not json"}]
+    [trace] = graph.tool_traces(items)
+    assert trace.arguments == "{not json"
+    assert trace.result is None
+
+
+def test_ask_turn_returns_answer_and_traces(fake_kma):
+    g = graph.new_chat_graph()
+    turn = graph.ask_turn(g, "전주 날씨 알려줘", thread_id="t-turn")
+    assert "전주" in turn.answer
+    [trace] = turn.tool_traces
+    assert trace.arguments == {"location": "전주"}
+    assert trace.result["status"] == "ok"
+
+    # 다음 턴(일반 대화)에는 tool 기록이 없다: 지난 턴 것이 섞이지 않는다
+    assert graph.ask_turn(g, "고마워", thread_id="t-turn").tool_traces == []

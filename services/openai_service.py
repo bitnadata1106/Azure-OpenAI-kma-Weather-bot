@@ -26,6 +26,7 @@ from services import chat_completions_adapter as chat_adapter
 logger = logging.getLogger(__name__)
 
 # 날씨 안내는 사실 전달이 중요하므로 창의성(temperature)을 낮게 둔다.
+# 사실은 tool 결과와 시스템 프롬프트 규칙으로 고정하고, 인사말의 자유로움도 프롬프트로 허용한다 (graph.SYSTEM_PROMPT).
 DEFAULT_TEMPERATURE = 0.3
 
 # SDK 기본값(timeout 600초, 재시도 2회)이면 제공자가 느리거나 한도에 걸렸을 때 사용자가 몇 분씩 기다린다.
@@ -86,6 +87,13 @@ def create_response(
     if settings.llm_mode == "real":
         return _real_response_with_retry(input_items, tools, instructions)
     return _mock_response(input_items, tools, instructions)
+
+
+def describe_llm() -> str:
+    """화면에 보여 줄 현재 LLM 설정. 예: 'mock', 'groq · openai/gpt-oss-20b'. 키는 넣지 않는다."""
+    if settings.llm_mode != "real":
+        return "mock"
+    return f"{settings.llm_provider} · {_model_name()}"
 
 
 def to_input_items(response: Response) -> list[dict]:

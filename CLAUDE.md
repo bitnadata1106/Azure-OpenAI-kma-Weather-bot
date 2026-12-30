@@ -28,7 +28,9 @@
 
 ## 4. 목표 디렉터리 구조
 ```
-├── app.py                  # Streamlit UI (마지막 단계)
+├── app.py                  # Streamlit UI (💬 채팅 탭 / 🛠️ 개발자 화면 탭)
+├── ui/weather_card.py      # 채팅 탭 날씨 카드 (순수 함수)
+├── .streamlit/config.toml  # 파스텔톤 테마
 ├── main.py                 # CLI 진입점: 그래프 실행 루프
 ├── graph.py                # LangGraph StateGraph 정의 (노드, 엣지, 조건부 라우팅)
 ├── state.py                # AgentState (Responses API input 항목 리스트 등) 정의
@@ -63,7 +65,7 @@
 | `weather_api.py` | **완료**: `git mv`로 `tools/weather_tool.py`로 옮겼다 |
 | `weather_location.py`, 중복된 `LOCATION_COORDS` | **대체됨**: 9개 도시 딕셔너리 대신 기상청 공식 격자 파일로 전국 지역을 조회한다 (`tools/location_resolver.py`). 기존 파일은 `notebooks/`로 옮겼다 (git 추적 제외, 로컬 보관) |
 | `main.py` | **완료**: 그래프를 실행하는 CLI로 다시 작성했다 |
-| `streamlit_app.py` | `app.py` (마지막 단계). 지금은 없는 모듈(`audio_stt`, `chatbot`, `audio_tts`)을 import하고 있어 동작하지 않는다 |
+| `streamlit_app.py` | **완료**: `git mv`로 `app.py`로 옮기고 다시 작성했다. 기존 음성(STT/TTS) 기능은 모듈이 없고 Azure 구독이 끝나 빼고, 텍스트 채팅만 지원한다 (2026-12-26 사용자 결정) |
 | `audio.py`, `notebooks/`, `*.wav`, `*.mp3` | **결정됨**: `.gitignore`로 git 추적에서만 뺐다. 로컬 파일은 그대로 보관한다 |
 | `assistant_runner.py` | 빈 파일. 삭제 후보 (삭제 전에 사용자에게 확인) |
 
@@ -86,7 +88,14 @@
 5. **LangGraph 통합 테스트**: 실제 LLM으로 그래프 전체 실행 (`pytest -m real`)
 6. **오류 분석과 README 업데이트**
    - **재시도 정책 (완료, 2026-12-26 사용자 결정)**: 아래 9절. Streamlit에서는 `set_retry_notifier`로 재시도 안내를 화면에 연결한다.
-7. **Streamlit UI** (`app.py`)
+7. **Streamlit UI** (`app.py`) — 완료
+   - 그래프는 `st.cache_resource`로 하나만 만들고, 세션마다 `thread_id`를 다르게 준다. '새 대화'는 새 thread_id.
+   - 탭 2개가 같은 대화를 보여 준다 (2026-12-26 사용자 결정). 입력창은 탭 밖에 하나.
+     - 💬 채팅: 채팅과 결과(답변 + 날씨 카드)만. tool, Agent 흐름은 보여 주지 않는다.
+     - 🛠️ 개발자 화면: LLM 설정, thread_id, State 항목 수 / LLM에 보낼 항목 수, 질문마다 tool 호출(인자, 결과 status) (`graph.ask_turn()` → `ToolTrace`).
+   - 디자인: 파스텔톤, 둥근 말풍선 (`.streamlit/config.toml` 테마 + `app.py`의 CSS). 날씨 카드 이모지는 실제 값(강수 형태, 기온)으로만 고르고, 하늘 상태를 뜻하는 ☀️ 등은 쓰지 않는다 (데이터에 없음).
+   - 재시도 안내는 `st.status`에 띄운다. 안내 함수는 `ContextVar`라서 세션끼리 섞이지 않는다.
+   - 화면 테스트는 `streamlit.testing.v1.AppTest` (`tests/test_app.py`).
 8. (선택) **OpenAI로 전환**: 유료 키가 있을 때만
 
 ## 6. 규칙
@@ -116,6 +125,7 @@
 - mock의 '날씨' 키워드 규칙은 가짜 LLM의 판단을 흉내 내는 용도다. `openai_service.py`의 mock 안에만 둔다.
 - 실제 LLM 호출은 남은 단계 3부터 한다. 그 전에는 `LLM_MODE=real`로 실행하지 않는다.
 - **제공자**: `LLM_MODE=real`일 때 `LLM_PROVIDER=openai|groq|gemini`로 고른다. 경로는 `mock → groq / gemini → openai`.
+  - **답변 규칙** (2026-12-26 사용자 요청): 기상 정보는 tool 결과에 있는 항목만 말하고 지어내지 않는다 (예: 하늘 상태, 미세먼지, 예보). 날씨에 어울리는 따뜻한 말은 창의적으로 해도 된다. `graph.SYSTEM_PROMPT`에 둘을 나눠 적었다. temperature는 0.3을 유지한다 (답변 전체에 하나만 적용되므로 구분은 프롬프트로 한다).
   - **실제 LLM은 Groq를 쓴다** (2026-12-26 사용자 결정). Gemini는 서버 과부하로 응답이 매우 느려 되도록 쓰지 않는다. 어댑터와 프리셋은 선택지로 남겨 둔다. 실제 호출 검증과 Streamlit 개발도 Groq 기준으로 한다.
   - 제공자별 주소, 기본 모델, API 방식, store 지원 여부는 `services/openai_service.py`의 `PROVIDERS` 표 한 곳에 둔다. 모든 제공자는 같은 `OpenAI` 클라이언트를 쓰고 `base_url`만 다르다.
   - openai: Responses API, `store=False`를 보낸다.

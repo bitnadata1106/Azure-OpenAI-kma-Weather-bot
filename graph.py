@@ -17,6 +17,7 @@
 
 import json
 import logging
+from dataclasses import dataclass, field
 
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -27,10 +28,19 @@ from tools import TOOL_SCHEMAS, TOOLS
 
 logger = logging.getLogger(__name__)
 
+# 사실(기상 정보)과 표현(인사말)을 나눠서 규칙을 준다.
+# temperature는 답변 전체에 하나만 적용되므로, '사실은 그대로, 인사말은 자유롭게'는 프롬프트로 구분한다.
 SYSTEM_PROMPT = (
-    "너는 기상청 데이터로 대한민국 지역의 현재 날씨를 친절하게 알려주는 챗봇이야. "
-    "날씨를 물으면 반드시 get_weather tool로 조회한 결과만 근거로 답하고, 값을 지어내지 마. "
-    "tool 결과의 status가 ambiguous면 후보 지역을 보여주고 어느 곳인지 되물어."
+    "너는 기상청 데이터로 대한민국 지역의 현재 날씨를 친절하게 알려주는 챗봇이야.\n"
+    "[기상 정보: 지어내지 않기]\n"
+    "- 날씨를 물으면 반드시 get_weather tool로 조회하고, 결과에 있는 항목"
+    "(기온, 습도, 강수형태, 1시간 강수량, 풍속, 관측 시각)만 그대로 전달해.\n"
+    "- 결과에 없는 기상 정보(하늘 상태 맑음/흐림, 미세먼지, 체감온도, 최고·최저 기온, 예보나 앞으로의 날씨)는 "
+    "절대 지어내거나 추측하지 마. 그런 것을 물으면 이 데이터에는 없다고 솔직하게 말해.\n"
+    "- tool 결과의 status가 ambiguous면 후보 지역을 보여 주고 어느 곳인지 되물어.\n"
+    "[따뜻한 한마디: 자유롭게]\n"
+    "- 답변 끝에 실제 값에 어울리는 따뜻한 말 한두 문장(옷차림, 우산, 건강 챙기기 등)을 창의적으로 덧붙여.\n"
+    "- 단, 이 말에도 결과에 없는 기상 사실을 새로 넣지 마."
 )
 
 # LLM에 보낼 최근 메시지 수 (user + assistant 텍스트 메시지만 센다). 기존 코드의 messages_limit = 6과 같다.
@@ -173,14 +183,71 @@ def new_chat_graph():
 # ==========================
 # 실행 helper
 # ==========================
+@dataclass
+class ToolTrace:
+    """이번 턴에 일어난 tool 호출 하나: LLM이 요청한 것(name, arguments)과 실제 결과(result)."""
+    name: str
+    arguments: dict | str  # JSON으로 못 읽으면 받은 문자열 그대로
+    result: dict | str | None  # 결과가 없으면 None
+
+
+@dataclass
+class TurnResult:
+    answer: str
+    tool_traces: list[ToolTrace] = field(default_factory=list)
+
+
 def ask(graph, user_text: str, thread_id: str = "default") -> str:
     """
     질문 하나를 그래프에 넣고 최종 답변 텍스트를 돌려준다.
     """
+    return ask_turn(graph, user_text, thread_id).answer
+
+
+def ask_turn(graph, user_text: str, thread_id: str = "default") -> TurnResult:
+    """
+    ask()와 같지만, 이번 턴에 일어난 tool 호출 기록도 함께 돌려준다 (Streamlit 화면의 흐름 표시용).
+    """
     config = {"configurable": {"thread_id": thread_id}, "recursion_limit": RECURSION_LIMIT}
     # 새 user 항목만 넣는다. 이전 대화는 checkpointer가 갖고 있고, reducer가 뒤에 이어 붙인다.
     final_state = graph.invoke({"items": [{"role": "user", "content": user_text}]}, config)
-    return last_assistant_text(final_state["items"])
+    items = final_state["items"]
+    return TurnResult(answer=last_assistant_text(items), tool_traces=tool_traces(current_turn(items)))
+
+
+def saved_items(graph, thread_id: str) -> list[dict]:
+    """
+    checkpointer에 저장된 이 대화의 State 항목 전체 (개발자 화면에서 'State 몇 개 / LLM에 몇 개'를 보여 줄 때 쓴다).
+    """
+    snapshot = graph.get_state({"configurable": {"thread_id": thread_id}})
+    return snapshot.values.get("items", [])
+
+
+def current_turn(items: list[dict]) -> list[dict]:
+    """
+    마지막 user 메시지부터 끝까지 = 이번 질문 하나에 대해 쌓인 항목들.
+    """
+    starts = [i for i, item in enumerate(items) if item.get("role") == "user"]
+    return items[starts[-1]:] if starts else items
+
+
+def tool_traces(items: list[dict]) -> list[ToolTrace]:
+    """
+    function_call과 function_call_output을 call_id로 짝지어, 요청 순서대로 돌려준다.
+    """
+    outputs = {i["call_id"]: i["output"] for i in items if i.get("type") == "function_call_output"}
+    return [
+        ToolTrace(name=i["name"], arguments=_loads_or_raw(i["arguments"]),
+                  result=_loads_or_raw(outputs[i["call_id"]]) if i["call_id"] in outputs else None)
+        for i in items if i.get("type") == "function_call"
+    ]
+
+
+def _loads_or_raw(text: str):
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return text
 
 
 def last_assistant_text(items: list[dict]) -> str:
