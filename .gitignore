@@ -3,3 +3,12 @@
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+
+# 이번 리팩터링 범위 밖 (로컬에는 보관)
+audio.py
+notebooks/
+*.wav
+*.mp3
+
+# 일회성 작업 지침 (로컬 보관)
+docs/
