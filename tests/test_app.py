@@ -41,7 +41,8 @@ def test_first_screen(app):
     assert app.title[0].value == "🌤️ 기상청 날씨 AI Agent"
     assert [t.label for t in app.tabs] == ["💬 채팅", "🛠️ 개발자 화면"]
     assert any("☀️🌧️⛄🌈" in m.value for m in _chat_tab(app).markdown)  # 첫 화면 인사
-    assert _developer_tab(app).metric[0].value == "mock"  # LLM 설정은 개발자 화면에만
+    assert any("`mock`" in m.value for m in _developer_tab(app).markdown)  # LLM 설정은 개발자 화면에만
+    assert not any("`mock`" in m.value for m in _chat_tab(app).markdown)
     assert app.session_state.messages == []
 
 
@@ -64,7 +65,7 @@ def test_developer_tab_shows_tool_trace_and_state(app, fake_kma):
     # 질문마다 접이식 칸: tool 이름, 인자, 결과 status
     assert dev.expander[0].label == "🔧 Agent 흐름: tool 호출 1회"
     assert any("get_weather" in m.value and "ok" in m.value for m in dev.expander[0].markdown)
-    assert int(dev.metric[1].value) == 4  # user, function_call, function_call_output, message
+    assert int(dev.metric[0].value) == 4  # State 항목: user, function_call, function_call_output, message
     assert json.loads(app.json[0].value) == {"location": "전주"}   # LLM(mock)이 만든 인자
     assert json.loads(app.json[1].value)["status"] == "ok"          # tool 결과
 

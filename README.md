@@ -24,6 +24,12 @@ bot:  전주(전북특별자치도 전주시)의 현재 날씨는 다음과 같�
 ```
 실제 LLM(Groq `openai/gpt-oss-20b`)과 실제 기상청 API로 실행한 결과입니다. 답변의 수치는 모두 tool 결과와 같습니다.
 
+| 💬 채팅 탭 | 🛠️ 개발자 화면 탭 |
+|---|---|
+| ![채팅 탭](./assets/streamlit_chat.png) | ![개발자 화면 탭](./assets/streamlit_developer.png) |
+
+Streamlit 화면은 탭 두 개로 같은 대화를 보여 줍니다. 채팅 탭에는 답변과 날씨 카드만, 개발자 화면 탭에는 LLM이 만든 tool 인자와 tool 결과를 질문마다 보여 줍니다.
+
 ### Project Goal
 * 키워드 if문 대신 LLM이 날씨 조회 여부와 지역명을 판단하는 Agent 만들기
 * LLM 호출, 실행 흐름, 외부 API 호출의 역할을 계층별로 나누기
@@ -58,31 +64,21 @@ Responses API는 OpenAI가 새 프로젝트에 권장하는 인터페이스라�
 
 ## 3. Architecture
 
-```mermaid
-graph TD;
-	__start__([<p>__start__</p>]):::first
-	llm(llm)
-	tools(tools)
-	__end__([<p>__end__</p>]):::last
-	__start__ --> llm;
-	llm -.-> __end__;
-	llm -.-> tools;
-	tools --> llm;
-	classDef default fill:#f2f0ff,line-height:1.2
-	classDef first fill-opacity:0
-	classDef last fill:#bfb6fc
-```
+![날씨 AI Agent 계층별 아키텍처](./assets/weather_aiagent_architecture.png)
 
 ```text
-질문 → llm → (tool 요청이 있으면) tools → llm → 답변
+사용자 화면 → llm 노드 → 조건부 엣지 → (요청 있음) tools 노드 → get_weather → 기상청 API → llm 노드 → 최종 답변
 ```
 
 | 계층 | 역할 | 파일 |
 |---|---|---|
-| **OpenAI SDK** | Responses API 호출, tool 목록 전달, `function_call` 응답 받기, 제공자 선택, Gemini용 형식 변환 | `services/openai_service.py`, `services/chat_completions_adapter.py` |
-| **LangGraph** | llm 노드 → 조건부 엣지 → tools 노드 → llm으로 이어지는 실행 흐름, 대화 State 관리 | `graph.py`, `state.py` |
-| **Tool** | 지역명 → 격자 좌표 변환, 기상청 초단기실황 API 호출 | `tools/weather_tool.py`, `tools/location_resolver.py` |
+| **사용자 화면** | 질문을 그래프에 넣고 최종 답변을 보여 줌 | `app.py`, `ui/` (Streamlit), `main.py` (CLI) |
+| **LLM 계층** | 판단하고 문장을 만듦: Responses API 호출, tool 목록 전달, `function_call` 응답 받기, mock/제공자 선택, Gemini용 형식 변환 | `services/openai_service.py`, `services/chat_completions_adapter.py` |
+| **LangGraph 계층** | 실행 순서를 정함: llm 노드 → 조건부 엣지 → tools 노드 → llm, 대화 State 관리 | `graph.py`, `state.py` |
+| **Python Tool 계층** | 실제 데이터를 가져옴: 지역명 → 격자 좌표 변환, 기상청 초단기실황 API 호출 | `tools/weather_tool.py`, `tools/location_resolver.py`, `data/kma_grid.csv` |
+| **공통 모듈** | 설정과 재시도를 여러 계층이 함께 사용 | `config/settings.py`, `common/retry.py` (LLM 1회, 기상청 2회 재시도) |
 
+**LangGraph만 LLM 계층과 Python Tool 계층을 호출하고, 두 계층은 서로를 모릅니다.**
 `graph.py`는 OpenAI 클라이언트를 직접 만들지 않고 service 함수만 호출합니다. Tool은 LLM과 그래프를 모르는 순수 Python 함수입니다.
 
 **LLM 제공자**는 `services/openai_service.py`의 `PROVIDERS` 표 한 곳에서 고릅니다. 모든 제공자가 같은 `OpenAI` 클라이언트를 쓰고 `base_url`만 다릅니다.
@@ -107,8 +103,9 @@ graph TD;
 |---|---|---|
 | Agent 흐름 | **개인 핵심 담당** | StateGraph 구성, 조건부 엣지, `call_id` 짝 맞추기, 최근 6개 메시지 제한, checkpointer |
 | LLM 호출 계층 | **개인 핵심 담당** | Responses API 호출, 제공자 프리셋(Groq, Gemini, OpenAI), Gemini용 Chat Completions 어댑터, SDK 형식을 그대로 따르는 mock 모드, timeout 15초와 일시적 오류 1회 재시도 |
-| 기상청 Tool | **개인 핵심 담당** | tool 스키마, 기준시각 계산, 결과 상태 4종, 인증키가 오류 메시지에 노출되지 않게 처리 |
+| 기상청 Tool | **개인 핵심 담당** | tool 스키마, 기준시각 계산, 결과 상태 4종, 인증키가 오류 메시지에 노출되지 않게 처리, timeout(연결 3초·읽기 7초)과 일시적 오류 2회 재시도 |
 | 지역 조회 | **개인 핵심 담당** | 기상청 격자 파일 3,839개 지역을 CSV로 변환, 줄임말·시+구 결합형·중복 지역 처리 |
+| Streamlit UI | **개인 핵심 담당** | 채팅 탭과 개발자 화면 탭, 날씨 카드(실제 값으로만 이모지 선택), 세션별 `thread_id`, 재시도 안내 |
 | 테스트 | **개인 핵심 담당** | pytest 170개(mock 설정 강제, 네트워크 차단), 실제 LLM 통합 테스트 3개(`pytest -m real`) |
 
 <br>
@@ -166,7 +163,7 @@ def pending_function_calls(items: list[dict]) -> list[dict]:
 |---|---|
 | 7턴 대화, LLM 호출 11회 | 보낸 메시지 항상 6개 이하, 짝 없는 `function_call_output` 0건, 항상 user로 시작 |
 | 없는 tool 이름, 깨진 JSON 인자, 틀린 인자 이름 | 그래프가 멈추지 않고 `status: error` 결과를 LLM에 전달 |
-| LLM이 tool만 계속 요청하도록 강제 | 10 step에서 `GraphRecursionError`로 중단, CLI는 안내 문구로 응답 |
+| LLM이 tool만 계속 요청하도록 강제 | 10 step에서 `GraphRecursionError`로 중단, CLI와 Streamlit은 안내 문구로 응답 |
 | 실제 LLM(Groq) 통합 테스트 3개: 날씨 질문, 되묻기(중구 → 부산 중구), 일반 대화 | 3개 통과, LLM 호출 7회, 토큰 입력 3,149 / 출력 779 |
 
 ### 5-3. Mock vs Real
@@ -211,7 +208,7 @@ bot:  전주(전북특별자치도 전주시)의 현재 기온은 -4.3 °C입니
 
 ① **지역명 → 격자 좌표:** `data/kma_grid.csv`에서 지역명을 찾습니다. (`resolve_location()`, 예: "전주" → nx=63, ny=89)<br>
 ② **기준시각 계산:** 매시 40분 전이면 한 시간 전 자료를 요청합니다. (`get_base_time_for_ncst()`)<br>
-③ **API 호출:** 격자 좌표와 기준시각으로 초단기실황을 요청합니다. timeout은 10초입니다.<br>
+③ **API 호출:** 격자 좌표와 기준시각으로 초단기실황을 요청합니다. timeout은 연결 3초, 읽기 7초이고 일시적 오류는 최대 2회 재시도합니다.<br>
 ④ **dict 반환:** 기온, 습도, 강수형태, 1시간 강수량, 풍속을 담아 돌려줍니다. 문장은 LLM이 만듭니다.
 
 | status | 언제 | 함께 주는 값 | LLM의 다음 행동 |
@@ -292,6 +289,9 @@ def get_weather(location: str) -> dict:
 ![LangGraph](https://img.shields.io/badge/LangGraph-StateGraph-1C3C3C?style=flat&logo=langchain&logoColor=white)
 ![Groq](https://img.shields.io/badge/Groq-gpt--oss--20b-F55036?style=flat)
 
+### UI
+![Streamlit](https://img.shields.io/badge/Streamlit-FF4B4B?style=flat&logo=streamlit&logoColor=white)
+
 ### Data
 ![KMA API](https://img.shields.io/badge/기상청_초단기실황_API-005BAC?style=flat)
 
@@ -310,6 +310,7 @@ Azure-OpenAI-kma-Weather-bot/
 ├─ ui/
 │  └─ weather_card.py       # 날씨 카드: 실제 값(강수·기온)으로 이모지 선택, HTML escape
 ├─ .streamlit/config.toml   # 파스텔톤 테마
+├─ assets/                  # README 이미지 (아키텍처, 화면 캡처)
 ├─ main.py                  # CLI 진입점: 질문을 그래프에 넣고 답변 출력
 ├─ graph.py                 # LangGraph StateGraph: llm/tools 노드, 조건부 엣지, 메시지 제한
 ├─ state.py                 # AgentState: Responses API input 항목 리스트
@@ -390,13 +391,14 @@ LLM_MODE=real pytest -m real -s           # 실제 LLM 통합 테스트 (LLM 호
 - **지원 지역 9개 도시 → 기상청 공식 격자 기준 전국 3,839개 지역**
 - pytest 170개 통과, 실제 LLM 통합 테스트 3개 통과 (날씨 질문, 되묻기, 일반 대화)
 - 6개 메시지 제한이 실제 API에서도 짝 깨짐 없이 동작, 잘린 정보는 모델이 tool을 다시 호출해 보완
+- Streamlit 개발자 화면에서 LLM이 만든 tool 인자와 tool 결과를 질문마다 확인
 - 오류 3가지 경우에서 봇 답변과 로그의 인증키 노출 0건
 
 <br>
 
 ## 10. Next Steps
 
-현재 구현은 실제 LLM(Groq)과 실제 기상청 API로 동작하는 CLI MVP 수준으로, 실제 운영 환경으로 확장하려면 다음 작업이 필요합니다.
+현재 구현은 실제 LLM(Groq)과 실제 기상청 API로 동작하는 CLI·Streamlit MVP 수준으로, 실제 운영 환경으로 확장하려면 다음 작업이 필요합니다.
 
 * **Gemini 연결**: 과부하가 덜한 고정 모델(flash-lite 계열)이나 한가한 시간대에 다시 시도하고, 어댑터로 tool 왕복을 검증
 * **OpenAI 전환**: 유료 키로 `LLM_PROVIDER=openai` 통합 테스트를 다시 실행하고, reasoning 모델을 `store=False`로 쓸 때 필요한 설정 점검

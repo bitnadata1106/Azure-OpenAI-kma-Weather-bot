@@ -129,10 +129,11 @@ def render_hero() -> None:
 # ==========================
 def render_developer_tab() -> None:
     items = saved_items(get_graph(), st.session_state.thread_id)
-    col1, col2, col3 = st.columns(3)
-    col1.metric("LLM", describe_llm())
-    col2.metric("State 항목", len(items))
-    col3.metric(f"LLM에 보낼 항목 (최근 {MESSAGES_LIMIT}개 메시지)", len(trim_to_recent_messages(items)))
+    # 모델 이름은 길어서(예: groq · openai/gpt-oss-20b) metric 칸에 넣으면 잘린다 → 글자 줄로 보여 준다
+    st.markdown(f"**LLM:** `{describe_llm()}`")
+    col1, col2 = st.columns(2)
+    col1.metric("State 항목", len(items))
+    col2.metric(f"LLM에 보낼 항목 (최근 {MESSAGES_LIMIT}개 메시지)", len(trim_to_recent_messages(items)))
     st.caption(f"대화 ID(thread_id): `{st.session_state.thread_id}`")
     if settings.llm_mode != "real":
         st.caption("mock 모드: 실제 LLM 대신 규칙으로 흉내 낸 응답입니다. 기상청 API는 실제로 호출합니다.")
